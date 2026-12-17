@@ -90,6 +90,23 @@ x264 preset for the software encoder (default superfast, ultrafast above 1080p30
 .TP
 .B TR_X264_THREADS
 Encoder threads (default: up to 4).
+.TP
+.B TR_X264_OPTS
+Extra x264 options,
+.IR key = value
+pairs separated by colons (ffmpeg x264\-params syntax), e.g.
+.BR subme=1 .
+Zero\-latency settings (no B\-frames, no lookahead) are always kept. With the automatic preset
+the agent uses
+.BR subme=0 ;
+an explicit
+.B TR_X264_PRESET
+keeps the preset's own value.
+.TP
+.B TR_YUV_IMPL
+RGB to YUV conversion path:
+.BR scalar ", " sse2 " or " avx2
+(default: the best the CPU supports).
 .SH FILES
 .TP
 .I /etc/default/tailremote-pve

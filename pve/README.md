@@ -288,21 +288,29 @@ Everything below is automated in `tests/e2e/run.sh`. **Not yet run on an actual 
 | Tier 1, resize request: guest (virtio-gpu) switches resolution, stream follows | pass |
 | Tier 1 clipboard: browser → VM (Ctrl+V) and VM → browser, through a vdagent in the guest | pass |
 | Tier 1 audio: 440 Hz tone played in the guest (HDA), measured in the browser with WebAudio | 441 Hz, −23 dB |
-| Agent CPU, x264, Release build | ~0.6 core at 60 fps (1280×800 source, D-Bus); ≤ 0.27 core at 1024×768 / 25 fps (VNC); ~3 % static |
+| Agent CPU, x264, Release build (measured with 0.2.x, before the SIMD conversion) | ~0.6 core at 60 fps (1280×800 source, D-Bus); ≤ 0.27 core at 1024×768 / 25 fps (VNC); ~3 % static |
 | ASan/UBSan across unit + e2e runs | clean |
 
-Software encoder cost on desktop-like content (`build-pve/bench_pve_x264`, 4 vCPU Xeon @ 2.3 GHz,
-CPU time across all encoder threads):
+Software encoder cost on synthetic desktop content (`build-pve/bench_pve_x264`, 4 vCPU Xeon @
+2.3 GHz with AVX2, CPU time across all encoder threads, including RGB → YUV conversion):
 
-| Stream | Preset | Cores at 30 fps | Bitrate |
-|---|---|---|---|
-| 1024×768 | superfast | 0.13 | ~3 Mbps |
-| 1280×720 | superfast | 0.14 | ~4 Mbps |
-| 1920×1080 | superfast | 0.34 | ~5 Mbps |
-| 2560×1440 | ultrafast | 0.46 | ~9 Mbps |
+| Stream | Preset | Cores at 30 fps | Cores at 60 fps | Bitrate at 30 fps |
+|---|---|---|---|---|
+| 1280×800 | superfast | 0.11 | 0.22 | ~3 Mbps |
+| 1920×1080 → 1280×720 (scaled) | superfast | 0.12 | 0.23 | ~3 Mbps |
+| 1920×1080 | superfast (ultrafast at 60) | 0.19 | 0.33 | ~5 Mbps |
+| 2560×1440 | ultrafast | 0.33 | 0.71 | ~9 Mbps |
 
-Run the benchmark on your own node to size it. Override the preset with `TR_X264_PRESET` and
-the thread count with `TR_X264_THREADS`.
+That is 25–57 % less than 0.2.x. The RGB → YUV conversion and scaler use SSE2, or AVX2 when the
+CPU has it (chosen at run time, bit-identical to the scalar code). The auto-picked superfast
+preset runs with whole-pixel motion refinement (`subme=0`), which costs nothing visible on
+desktop content and about 2 dB PSNR on high-bitrate video playing in the guest; set
+`TR_X264_OPTS=subme=1` to get it back. Each encoder logs its settings and SIMD paths when it
+starts (`[x264] ... RGB->YUV: avx2`).
+
+Run the benchmark on your own node to size it. Override the preset with `TR_X264_PRESET`, the
+thread count with `TR_X264_THREADS`, other x264 options with `TR_X264_OPTS` and the conversion
+path with `TR_YUV_IMPL` (see the man page).
 
 ### Not yet verified
 

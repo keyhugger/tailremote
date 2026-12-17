@@ -1,0 +1,109 @@
+.TH TAILREMOTE-PVE 1 "2026" "tailremote-pve 0.2" "System Administration"
+.SH NAME
+tailremote-pve \- stream Proxmox/QEMU virtual machines to a web browser, agentless
+.SH SYNOPSIS
+.B tailremote-pve
+.RB [ serve ]
+.RI [ options ]
+.br
+.B tailremote-pve list
+.RI [ options ]
+.br
+.B tailremote-pve snapshot
+.I vm-id out.ppm
+.RI [ options ]
+.br
+.B tailremote-pve
+.RB ( \-\-version | \-\-help )
+.SH DESCRIPTION
+.B tailremote-pve
+runs on a Proxmox VE node and streams any running VM to a web browser over WebRTC (H.264),
+with nothing installed in the guest. It attaches to each VM through QEMU itself, by passing
+QEMU a socket via a short-lived QMP
+.B add_client
+call, so VNC passwords are never used or changed:
+.IP \(bu 2
+.B QEMU D-Bus display
+(tier 1), when the VM runs with
+.BR "\-display dbus,p2p=yes" :
+frames pushed by QEMU (60 fps with virtio-gpu), guest resize ("Match size" in the viewer),
+guest hardware cursor.
+.IP \(bu 2
+.B VNC
+(tier 0) otherwise: works with every VM as Proxmox starts it, up to 30 fps.
+.PP
+Every VM appears as a selectable display in the web viewer. Viewer input (keyboard as
+layout-independent scancodes, absolute or relative mouse) is sent to the VM.
+.SH COMMANDS
+.TP
+.B serve
+Start the streaming server (default command). Prints the viewer URL and token.
+.TP
+.B list
+List the VMs that can be streamed, with size and transport
+.RB ( dbus " or " vnc ).
+.TP
+.BI "snapshot " "vm-id out.ppm"
+Grab one frame from a VM into a PPM image (connectivity check).
+.SH OPTIONS
+.TP
+.BI \-\-port " N"
+HTTP/signaling port, on all interfaces (default 7444).
+.TP
+.BI \-\-token " TOKEN"
+Access token required by viewers. Without it, a random token is generated on each start.
+.TP
+.BI \-\-web\-dir " DIR"
+Web viewer assets (default: auto-detected, packaged in /usr/share/tailremote-pve/web).
+.TP
+.B \-\-no\-proxmox
+Do not discover Proxmox VMs.
+.TP
+.BI \-\-run\-dir " DIR"
+Proxmox runtime directory (default /var/run/qemu-server).
+.TP
+.BI \-\-conf\-dir " DIR"
+Proxmox VM configuration directory (default /etc/pve/qemu-server).
+.TP
+.BI \-\-vm " SPEC"
+Add a VM explicitly (repeatable). SPEC is comma-separated
+.IR key = value :
+.BR id = (required),
+.BR name =,
+.BR qmp = path,
+.BR vnc = unix:path " or " host:port ,
+.BR password = (direct VNC),
+.BR dbus = auto | on | off .
+.SH ENVIRONMENT
+.TP
+.B TR_X264_PRESET
+x264 preset for the software encoder (default superfast, ultrafast above 1080p30).
+.TP
+.B TR_X264_THREADS
+Encoder threads (default: up to 4).
+.SH FILES
+.TP
+.I /etc/default/tailremote-pve
+Arguments for the systemd service, including the access token generated at installation
+(mode 600).
+.TP
+.I /usr/lib/systemd/system/tailremote-pve.service
+The service. It is installed but not started:
+.B systemctl enable \-\-now tailremote\-pve
+.SH SECURITY
+The token grants console access, including keyboard input, to every VM on the node: treat it
+like root credentials. Signaling is plain HTTP; keep the port on a management network or VPN.
+Viewer file transfer is disabled, so nothing is written to the node's filesystem.
+Viewers need TCP to the port and UDP to the node (WebRTC media).
+.SH EXAMPLES
+Enable the D-Bus display on a VM (full stop/start required):
+.PP
+.nf
+.RS
+qm set 100 \-\-vga virtio \-\-args '\-display dbus,p2p=yes'
+qm stop 100 && qm start 100
+.RE
+.fi
+.SH SEE ALSO
+.BR qm (1),
+/usr/share/doc/tailremote-pve/README.md

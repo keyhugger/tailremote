@@ -55,6 +55,38 @@ pixel data on QEMU 7/8), damage updates, and cursor image/position.
 The Proxmox web console (noVNC/SPICE) keeps working next to it. VMs are discovered from running
 PID files; names come from `/etc/pve/qemu-server/<vmid>.conf`.
 
+## Install (package)
+
+Download the `.deb` for your Proxmox release from the CI run's artifacts
+(`tailremote-pve-bookworm` for Proxmox VE 8, `tailremote-pve-trixie` for Proxmox VE 9),
+copy it to the node, then:
+
+```bash
+apt install ./tailremote-pve_*.deb
+```
+
+```bash
+tailremote-pve list
+```
+
+```bash
+systemctl enable --now tailremote-pve
+```
+
+apt pulls the few libraries it needs (x264, plus GLib and OpenSSL, which Proxmox already has)
+from the Debian repositories the node already uses; no build tools land on the hypervisor.
+The package:
+- installs `/usr/bin/tailremote-pve`, the web viewer, a man page and a systemd service;
+- generates an access token in `/etc/default/tailremote-pve` (root-only), where the viewer URL
+  is `http://<node>:7444/?token=<token>`;
+- does **not** start the service on install, because it grants console access to every VM.
+
+Upgrades keep the token and restart a running service. `apt purge tailremote-pve` removes
+the token file too.
+
+To build the package yourself, run `pve/packaging/build-deb.sh` on (or in a container of) the
+target release; `pve/packaging/test-deb.sh` install-tests it on a clean system.
+
 ## Build
 
 On the Proxmox node (Debian 12/13 based), or any Debian/Ubuntu box:

@@ -258,6 +258,69 @@ jobs:
           cmake --build build-pve-asan --parallel
           ctest --test-dir build-pve-asan --output-on-failure
 
+  package-pve:
+    name: PVE Agent .deb (${{ matrix.codename }})
+    needs: changes
+    if: needs.changes.outputs.pve == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - codename: bookworm   # Proxmox VE 8
+          - codename: trixie     # Proxmox VE 9
+    container: debian:${{ matrix.codename }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential cmake pkg-config dpkg-dev \
+            libssl-dev libx264-dev libglib2.0-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build package (unit tests gate the build)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          pve/packaging/build-deb.sh dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailremote-pve-${{ matrix.codename }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  package-pve-install-test:
+    name: PVE Agent .deb install test (${{ matrix.codename }})
+    needs: package-pve
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        codename: [bookworm, trixie]
+    # A fresh container without build tools: runtime dependencies must come from the package.
+    container: debian:${{ matrix.codename }}
+    steps:
+      - name: Checkout test script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: pve/packaging
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: tailremote-pve-${{ matrix.codename }}
+          path: dist
+
+      - name: Install, run, remove, purge
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd
+          pve/packaging/test-deb.sh dist/*.deb
+
   pve-e2e:
     name: PVE Agent E2E (QEMU VMs + Chromium viewer)
     needs: changes

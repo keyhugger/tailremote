@@ -288,7 +288,7 @@ Everything below is automated in `tests/e2e/run.sh`. **Not yet run on an actual 
 | Tier 1, resize request: guest (virtio-gpu) switches resolution, stream follows | pass |
 | Tier 1 clipboard: browser → VM (Ctrl+V) and VM → browser, through a vdagent in the guest | pass |
 | Tier 1 audio: 440 Hz tone played in the guest (HDA), measured in the browser with WebAudio | 441 Hz, −23 dB |
-| Agent CPU, x264, Release build (measured with 0.2.x, before the SIMD conversion) | ~0.6 core at 60 fps (1280×800 source, D-Bus); ≤ 0.27 core at 1024×768 / 25 fps (VNC); ~3 % static |
+| Agent CPU, x264, Release build, 60 Hz guest animation (160×120 box, 1280×800 D-Bus source, stream scaled to the viewer) | **~0.27 core** (0.3.2) vs ~0.33 core converting whole frames, ~0.6 core in 0.2.x; ~3 % static |
 | ASan/UBSan across unit + e2e runs | clean |
 
 Software encoder cost on synthetic desktop content (`build-pve/bench_pve_x264`, 4 vCPU Xeon @
@@ -307,6 +307,20 @@ preset runs with whole-pixel motion refinement (`subme=0`), which costs nothing 
 desktop content and about 2 dB PSNR on high-bitrate video playing in the guest; set
 `TR_X264_OPTS=subme=1` to get it back. Each encoder logs its settings and SIMD paths when it
 starts (`[x264] ... RGB->YUV: avx2`).
+
+**Only changed rows are copied and converted.** Both VM sources record which framebuffer rows
+each update touched (VNC rects, D-Bus `Update`/`UpdateMap`, cursor moves). The capture copies
+only rows changed since its previous frame and tells the encoder, which keeps its YUV picture
+and reconverts only the rows that depend on them, including through the scaler. QEMU 8
+presents virtio-gpu frames as a full `Scanout` every time; the agent diffs those against the
+current picture and reuses its buffer. The result is bit-identical to converting whole frames:
+unit tests check this exhaustively, and the e2e suite runs with `TR_DAMAGE_VERIFY=1`, which
+checks every incremental copy and conversion against a full one. A 125-row change on a 1080p
+frame converts in 0.05 ms instead of 0.74 ms. `TR_PVE_NO_DAMAGE=1` turns this off.
+
+Profiled on that animation, what remains is about one third x264 and most of the rest QEMU 8's
+inline transport: every frame's pixels are read off the D-Bus socket and copied by GLib. QEMU ≥ 9
+(Proxmox 8.2+) shares the picture through memory instead, which removes that part.
 
 Run the benchmark on your own node to size it. Override the preset with `TR_X264_PRESET`, the
 thread count with `TR_X264_THREADS`, other x264 options with `TR_X264_OPTS` and the conversion
@@ -355,6 +369,11 @@ Shared files changed, each also usable by the desktop host:
 - `linux/include/tr_audio.h`, `tr_audio_pipewire.c`, `tr_host_media.c`, `tr_host_sessions.c`:
   audio can follow the session's display (`tr_audio_create_for_display`,
   `tr_audio_set_display`); the desktop host ignores the display and captures as before.
+- `linux/include/tr_capture.h`, `linux/src/encoder/tr_encoder_x264.c`, `tr_rgb2yuv.{c,h}`,
+  `linux/src/host/tr_host_media.c`: frames can carry an optional changed-row range
+  (`damage_valid`, `damage_y0/y1`); the x264 backend then reconverts only the affected picture
+  rows, and the host drops the hint after a frame that never reached the encoder. Other
+  captures leave it zeroed and other encoders ignore it.
 - `linux/src/host/tr_host.c`, `tr_host.h`: `tr_host_send_display_message` sends a DataChannel
   message to the sessions watching one display (used for VM → viewer clipboard text).
 - `web/transfer-clipboard.js`: clipboard requests carry the session id
@@ -375,11 +394,16 @@ pve/tests/e2e/run.sh build-pve/tailremote-pve
   resize, cut-text, VNC auth with an independent DES vector, oversized rects.
 - D-Bus display client against a scripted fake QEMU (`test_qdbus.c`): shared-memory and inline
   scanouts, pixel formats, short-map rejection, cursor compositing, Keyboard/Mouse/SetUIInfo
-  calls, absolute→relative mouse switch, Disable, connection loss.
+  calls, absolute→relative mouse switch, Disable, connection loss, clipboard and audio. Every
+  frame copy goes through the incremental (changed rows only) path and is compared with a full
+  copy.
+- The RGB → YUV converter and scaler: every SIMD path bit-exact against the original scalar
+  code, and changed-rows-only updates against full conversions.
 - The keymap and the x264 backend.
 
 **End-to-end suite** (three scenarios: Proxmox discovery + SeaBIOS, Linux over VNC, Linux over
-D-Bus on virtio-gpu with a 60 Hz animation and resize). It needs:
+D-Bus on virtio-gpu with a 60 Hz animation, resize, audio and clipboard). Agents run with
+`TR_DAMAGE_VERIFY=1`, so a stale row anywhere fails the run. It needs:
 - `qemu-system-x86_64`, `zstd`, `gcc` with static libc, and Node with Playwright's Chromium;
 - `apt-get` to fetch a guest kernel, its modules and busybox once.
 

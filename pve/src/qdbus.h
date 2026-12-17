@@ -21,6 +21,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "damage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,11 +48,13 @@ const char *tr_qdbus_transport(const tr_qdbus_t *q);
 /*
  * Copy the current picture as XRGB8888 (stride = w*4) into *dst, realloc'ing as needed.
  * When the guest uses a hardware cursor and it is visible, it is blended in and *cursor_drawn
- * is set (the viewer should then hide its local pointer). Returns the sequence number of the
- * copied state, or 0 when no scanout has been received.
+ * is set (the viewer should then hide its local pointer). With a view, *dst must still hold
+ * what the previous copy through that view left there: only changed rows are copied and the
+ * view reports which (see damage.h). Returns the sequence number of the copied state, or 0
+ * when no scanout has been received.
  */
 uint64_t tr_qdbus_copy_frame(tr_qdbus_t *q, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h,
-                             bool *cursor_drawn);
+                             bool *cursor_drawn, tr_damage_view_t *view);
 
 /* Pointer with RFB button-mask semantics (1 left, 2 middle, 4 right, 8/16 wheel up/down,
  * 32/64 wheel left/right, 128 back), coordinates in framebuffer pixels. */

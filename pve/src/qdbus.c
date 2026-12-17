@@ -109,6 +109,7 @@ struct tr_qdbus {
     const uint8_t *map_px;
     uint32_t map_stride;
     uint32_t map_fmt;
+    tr_damage_t dmg; /* rows written, for consumers' incremental copies */
     /* hardware cursor */
     uint8_t *cur; /* B,G,R,A bytes */
     int cur_w, cur_h, cur_hx, cur_hy;
@@ -244,11 +245,61 @@ static void drop_map_locked(tr_qdbus_t *q) {
     q->map_mode = false;
 }
 
+/* Rows the cursor is drawn into (nothing when hidden). */
+static void mark_cursor_locked(tr_qdbus_t *q) {
+    if (!q->cur || !q->cur_visible) return;
+    int64_t oy = (int64_t)q->cur_y - q->cur_hy;
+    tr_damage_mark(&q->dmg, oy, oy + q->cur_h);
+}
+
 static bool valid_dims(uint32_t w, uint32_t h) {
     return w > 0 && h > 0 && w <= QD_MAX_DIM && h <= QD_MAX_DIM;
 }
 
 /* ---------- Listener method handlers (D-Bus thread) ---------- */
+
+/*
+ * Some guests (e.g. virtio-gpu under QEMU 8.x) are presented as a full Scanout per frame even
+ * when little changed. For a same-size picture, compare row by row and rewrite (and mark as
+ * damaged) only rows that differ, so consumers copy and convert just those. This also reuses
+ * the buffer: a fresh 4+ MB allocation per frame costs page faults and zeroing. Returns false
+ * when the picture can't be reused (first scanout, new size, shared-map mode).
+ */
+static bool scanout_in_place(tr_qdbus_t *q, const uint8_t *px, uint32_t w, uint32_t h, uint32_t stride, uint32_t fmt,
+                             const char **bad) {
+    uint8_t *tmp = (uint8_t *)malloc((size_t)w * 4u);
+    if (!tmp) return false;
+    bool done = false;
+    pthread_mutex_lock(&q->fb_mu);
+    if (q->fb && !q->map_mode && q->have_scanout && q->w == w && q->h == h && q->dmg.gen && q->dmg.h == h) {
+        done = true;
+        int64_t run = -1; /* start of the current run of changed rows */
+        for (uint32_t y = 0; y <= h; ++y) {
+            bool changed = false;
+            if (y < h) {
+                if (!tr_qdbus_convert_row(fmt, px + (size_t)y * stride, tmp, w)) {
+                    *bad = "unsupported pixel format";
+                    break;
+                }
+                uint8_t *row = q->fb + (size_t)y * w * 4u;
+                if (memcmp(row, tmp, (size_t)w * 4u) != 0) {
+                    memcpy(row, tmp, (size_t)w * 4u);
+                    changed = true;
+                }
+            }
+            if (changed && run < 0) run = y;
+            if (!changed && run >= 0) {
+                tr_damage_mark(&q->dmg, run, y);
+                run = -1;
+            }
+        }
+        if (run >= 0) tr_damage_mark(&q->dmg, run, h);
+        q->disabled = false;
+    }
+    pthread_mutex_unlock(&q->fb_mu);
+    free(tmp);
+    return done;
+}
 
 static const char *on_scanout(tr_qdbus_t *q, GVariant *p) {
     guint32 w, h, stride, fmt;
@@ -260,6 +311,8 @@ static const char *on_scanout(tr_qdbus_t *q, GVariant *p) {
     uint32_t bpp = fmt_bpp(fmt);
     if (!valid_dims(w, h) || bpp == 0 || stride < w * bpp || len < (gsize)stride * (h - 1u) + (gsize)w * bpp) {
         bad = "invalid scanout";
+    } else if (scanout_in_place(q, px, w, h, stride, fmt, &bad)) {
+        /* Same size as the current picture: only the rows that differ were rewritten. */
     } else {
         uint8_t *nfb = (uint8_t *)malloc((size_t)w * h * 4u);
         if (!nfb) {
@@ -274,6 +327,12 @@ static const char *on_scanout(tr_qdbus_t *q, GVariant *p) {
                 bad = "unsupported pixel format";
             } else {
                 pthread_mutex_lock(&q->fb_mu);
+                if (tr_damage_reset(&q->dmg, h) != 0) {
+                    pthread_mutex_unlock(&q->fb_mu);
+                    free(nfb);
+                    g_variant_unref(data);
+                    return "out of memory";
+                }
                 drop_map_locked(q);
                 free(q->fb);
                 q->fb = nfb;
@@ -314,6 +373,7 @@ static const char *on_update(tr_qdbus_t *q, GVariant *p) {
                     break;
                 }
             }
+            tr_damage_mark(&q->dmg, y, (int64_t)y + ch);
         }
         pthread_mutex_unlock(&q->fb_mu);
     }
@@ -349,6 +409,11 @@ static const char *on_scanout_map(tr_qdbus_t *q, GDBusMethodInvocation *inv, GVa
     close(fd);
     if (base == MAP_FAILED) return "mmap failed";
     pthread_mutex_lock(&q->fb_mu);
+    if (tr_damage_reset(&q->dmg, h) != 0) {
+        pthread_mutex_unlock(&q->fb_mu);
+        munmap(base, need);
+        return "out of memory";
+    }
     drop_map_locked(q);
     free(q->fb);
     q->fb = NULL;
@@ -383,12 +448,14 @@ static const char *on_cursor_define(tr_qdbus_t *q, GVariant *p) {
         } else {
             memcpy(c, px, (size_t)w * (size_t)h * 4u);
             pthread_mutex_lock(&q->fb_mu);
+            mark_cursor_locked(q); /* where the old shape was drawn */
             free(q->cur);
             q->cur = c;
             q->cur_w = w;
             q->cur_h = h;
             q->cur_hx = hx;
             q->cur_hy = hy;
+            mark_cursor_locked(q);
             pthread_mutex_unlock(&q->fb_mu);
         }
     }
@@ -409,7 +476,13 @@ static void listener_method(GDBusConnection *c, const gchar *sender, const gchar
     } else if (strcmp(method, "ScanoutMap") == 0) {
         bad = on_scanout_map(q, inv, p);
     } else if (strcmp(method, "UpdateMap") == 0) {
-        bump(q); /* pixels already in the shared map */
+        /* Pixels are already in the shared map; note which rows changed. */
+        gint32 x, y, w, h;
+        g_variant_get(p, "(iiii)", &x, &y, &w, &h);
+        pthread_mutex_lock(&q->fb_mu);
+        if (h > 0) tr_damage_mark(&q->dmg, y, (int64_t)y + h);
+        pthread_mutex_unlock(&q->fb_mu);
+        bump(q);
     } else if (strcmp(method, "Disable") == 0) {
         pthread_mutex_lock(&q->fb_mu);
         q->disabled = true;
@@ -420,9 +493,11 @@ static void listener_method(GDBusConnection *c, const gchar *sender, const gchar
         g_variant_get(p, "(iii)", &x, &y, &on);
         pthread_mutex_lock(&q->fb_mu);
         bool changed = q->cur_x != x || q->cur_y != y || q->cur_visible != (on != 0);
+        if (changed) mark_cursor_locked(q);
         q->cur_x = x;
         q->cur_y = y;
         q->cur_visible = on != 0;
+        if (changed) mark_cursor_locked(q);
         bool drawn = q->cur != NULL;
         pthread_mutex_unlock(&q->fb_mu);
         if (changed && drawn) bump(q);
@@ -1251,6 +1326,7 @@ void tr_qdbus_destroy(tr_qdbus_t *q) {
     drop_map_locked(q);
     free(q->fb);
     free(q->cur);
+    tr_damage_free(&q->dmg);
     pthread_mutex_unlock(&q->fb_mu);
     g_main_loop_unref(q->loop);
     g_main_context_unref(q->ctx);
@@ -1298,25 +1374,33 @@ const char *tr_qdbus_transport(const tr_qdbus_t *cq) {
     return t;
 }
 
-static void blend_cursor_locked(tr_qdbus_t *q, uint8_t *dst, uint32_t w, uint32_t h) {
-    int ox = q->cur_x - q->cur_hx, oy = q->cur_y - q->cur_hy;
-    for (int cy = 0; cy < q->cur_h; ++cy) {
-        int y = oy + cy;
-        if (y < 0 || (uint32_t)y >= h) continue;
-        for (int cx = 0; cx < q->cur_w; ++cx) {
-            int x = ox + cx;
-            if (x < 0 || (uint32_t)x >= w) continue;
-            const uint8_t *s = q->cur + ((size_t)cy * (size_t)q->cur_w + (size_t)cx) * 4u;
-            uint32_t a = s[3];
-            if (a == 0) continue;
-            uint8_t *d = dst + ((size_t)y * w + (size_t)x) * 4u;
-            for (int c = 0; c < 3; ++c) d[c] = (uint8_t)((s[c] * a + d[c] * (255u - a) + 127u) / 255u);
-        }
+/* Blend the cursor's part of picture row y into row (w pixels). */
+static void blend_cursor_row_locked(tr_qdbus_t *q, uint8_t *row, uint32_t y, uint32_t w) {
+    int ox = q->cur_x - q->cur_hx;
+    int cy = (int)y - (q->cur_y - q->cur_hy);
+    if (cy < 0 || cy >= q->cur_h) return;
+    for (int cx = 0; cx < q->cur_w; ++cx) {
+        int x = ox + cx;
+        if (x < 0 || (uint32_t)x >= w) continue;
+        const uint8_t *s = q->cur + ((size_t)cy * (size_t)q->cur_w + (size_t)cx) * 4u;
+        uint32_t a = s[3];
+        if (a == 0) continue;
+        uint8_t *d = row + (size_t)x * 4u;
+        for (int c = 0; c < 3; ++c) d[c] = (uint8_t)((s[c] * a + d[c] * (255u - a) + 127u) / 255u);
+    }
+}
+
+static void copy_row_locked(tr_qdbus_t *q, uint8_t *dst, uint32_t y) {
+    uint8_t *out = dst + (size_t)y * q->w * 4u;
+    if (q->map_mode) {
+        tr_qdbus_convert_row(q->map_fmt, q->map_px + (size_t)y * q->map_stride, out, q->w);
+    } else {
+        memcpy(out, q->fb + (size_t)y * q->w * 4u, (size_t)q->w * 4u);
     }
 }
 
 uint64_t tr_qdbus_copy_frame(tr_qdbus_t *q, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h,
-                             bool *cursor_drawn) {
+                             bool *cursor_drawn, tr_damage_view_t *view) {
     if (cursor_drawn) *cursor_drawn = false;
     if (!q || !dst || !dst_cap) return 0;
     pthread_mutex_lock(&q->fb_mu);
@@ -1324,6 +1408,7 @@ uint64_t tr_qdbus_copy_frame(tr_qdbus_t *q, uint8_t **dst, size_t *dst_cap, uint
         pthread_mutex_unlock(&q->fb_mu);
         return 0;
     }
+    bool full = !view || !*dst || tr_damage_needs_full(&q->dmg, view, q->w, q->h);
     size_t need = (size_t)q->w * q->h * 4u;
     if (*dst_cap < need) {
         uint8_t *n = (uint8_t *)realloc(*dst, need);
@@ -1334,17 +1419,43 @@ uint64_t tr_qdbus_copy_frame(tr_qdbus_t *q, uint8_t **dst, size_t *dst_cap, uint
         *dst = n;
         *dst_cap = need;
     }
-    if (q->map_mode) {
-        for (uint32_t y = 0; y < q->h; ++y) {
-            tr_qdbus_convert_row(q->map_fmt, q->map_px + (size_t)y * q->map_stride, *dst + (size_t)y * q->w * 4u, q->w);
+    const bool cursor = q->cur && q->cur_visible;
+    /* Rows the cursor is blended into: if any of them is recopied, all are (a row keeping its
+     * old blend next to a fresh one would be fine, but blending twice would not). */
+    int64_t cy0 = cursor ? (int64_t)q->cur_y - q->cur_hy : 0, cy1 = cursor ? cy0 + q->cur_h : 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cy1 > (int64_t)q->h) cy1 = q->h;
+    bool cursor_dirty = false;
+    if (!full) {
+        for (int64_t y = cy0; y < cy1 && !cursor_dirty; ++y) cursor_dirty = tr_damage_row_dirty(&q->dmg, view, (uint32_t)y);
+    }
+    uint32_t y0 = UINT32_MAX, y1 = 0;
+    for (uint32_t y = 0; y < q->h; ++y) {
+        bool in_cursor = (int64_t)y >= cy0 && (int64_t)y < cy1;
+        if (!full && !tr_damage_row_dirty(&q->dmg, view, y) && !(in_cursor && cursor_dirty)) continue;
+        copy_row_locked(q, *dst, y);
+        if (in_cursor) blend_cursor_row_locked(q, *dst + (size_t)y * q->w * 4u, y, q->w);
+        if (y0 == UINT32_MAX) y0 = y;
+        y1 = y + 1u;
+    }
+    if (y0 == UINT32_MAX) y0 = y1 = 0;
+    if (view) tr_damage_commit(&q->dmg, view, q->w, q->h, !full, y0, y1);
+    if (!full && tr_damage_verify_enabled()) {
+        /* Test aid: rebuild every row as a full copy would and compare (still under fb_mu). */
+        uint8_t *tmp = (uint8_t *)malloc(need);
+        if (tmp) {
+            for (uint32_t y = 0; y < q->h; ++y) {
+                copy_row_locked(q, tmp, y);
+                if ((int64_t)y >= cy0 && (int64_t)y < cy1) blend_cursor_row_locked(q, tmp + (size_t)y * q->w * 4u, y, q->w);
+                if (memcmp(tmp + (size_t)y * q->w * 4u, *dst + (size_t)y * q->w * 4u, (size_t)q->w * 4u) != 0) {
+                    fprintf(stderr, "[qdbus] damage mismatch at row %u (reported rows %u..%u)\n", y, y0, y1);
+                    break;
+                }
+            }
+            free(tmp);
         }
-    } else {
-        memcpy(*dst, q->fb, need);
     }
-    if (q->cur && q->cur_visible) {
-        blend_cursor_locked(q, *dst, q->w, q->h);
-        if (cursor_drawn) *cursor_drawn = true;
-    }
+    if (cursor && cursor_drawn) *cursor_drawn = true;
     if (w) *w = q->w;
     if (h) *h = q->h;
     uint64_t seq = atomic_load(&q->seq);

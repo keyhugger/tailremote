@@ -23,7 +23,7 @@ pkg_check_modules(X264 IMPORTED_TARGET x264)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 
 if(NOT DEFINED TAILREMOTE_VERSION)
-  set(TAILREMOTE_VERSION "0.3.1")
+  set(TAILREMOTE_VERSION "0.3.2")
 endif()
 
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
@@ -92,6 +92,7 @@ endif()
 # VM backend: replaces Wayland capture/input, PipeWire audio and desktop integrations.
 set(PVE_CORE_SOURCES
   src/rfb.c
+  src/damage.c
   src/qmp.c
   src/qdbus.c
   src/vm.c

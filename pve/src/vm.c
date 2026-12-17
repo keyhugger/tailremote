@@ -531,8 +531,8 @@ int tr_vm_snapshot(const char *display_id, uint8_t **dst, size_t *cap, uint32_t 
     if (open_source(&ep, VM_CONNECT_TIMEOUT_MS, NULL, NULL, &src, err, err_cap) != 0) return -1;
     src_wait_first_frame(&src, 3000);
     uint64_t got = 0;
-    if (src.qd) got = tr_qdbus_copy_frame(src.qd, dst, cap, w, h, NULL);
-    else if (tr_rfb_seq(src.rfb) > 0) got = tr_rfb_copy_frame(src.rfb, dst, cap, w, h);
+    if (src.qd) got = tr_qdbus_copy_frame(src.qd, dst, cap, w, h, NULL, NULL);
+    else if (tr_rfb_seq(src.rfb) > 0) got = tr_rfb_copy_frame(src.rfb, dst, cap, w, h, NULL);
     if (transport) snprintf(transport, transport_cap, "%s (%s)", src_transport(&src), src_name(&src));
     src_destroy(&src);
     if (!got) {
@@ -826,13 +826,13 @@ uint64_t tr_vm_wait_update(tr_vm_conn_t *c, uint64_t last_seq, int timeout_ms) {
 }
 
 uint64_t tr_vm_copy_frame(tr_vm_conn_t *c, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
-                          bool *cursor_drawn) {
+                          bool *cursor_drawn, tr_damage_view_t *view) {
     if (cursor_drawn) *cursor_drawn = false;
     if (!c) return 0;
     pthread_mutex_lock(&c->mu);
     uint64_t got = 0;
-    if (c->src.qd) got = tr_qdbus_copy_frame(c->src.qd, dst, cap, w, h, cursor_drawn);
-    else if (c->src.rfb && tr_rfb_seq(c->src.rfb) > 0) got = tr_rfb_copy_frame(c->src.rfb, dst, cap, w, h);
+    if (c->src.qd) got = tr_qdbus_copy_frame(c->src.qd, dst, cap, w, h, cursor_drawn, view);
+    else if (c->src.rfb && tr_rfb_seq(c->src.rfb) > 0) got = tr_rfb_copy_frame(c->src.rfb, dst, cap, w, h, view);
     pthread_mutex_unlock(&c->mu);
     return got;
 }

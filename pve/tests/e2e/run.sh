@@ -36,6 +36,8 @@ PORT_B=${PORT_B:-17445}
 PORT_C=${PORT_C:-17446}
 MIN_FPS_DBUS=${MIN_FPS_DBUS:-40}
 mkdir -p "$RUN/conf" "$GUEST" "$OUT"
+# Every incremental (damage-limited) frame copy and conversion is checked against a full one.
+export TR_DAMAGE_VERIFY=1
 
 pids=()
 cleanup() {
@@ -209,6 +211,9 @@ node "$HERE/viewer_e2e.mjs" linux "http://127.0.0.1:$PORT_C/?token=$TOKEN_C" "$O
   --audio --clipboard
 grep -q 'connected via QEMU D-Bus display.*audio, clipboard' "$OUT/agent-c.log"
 
+if grep -q 'damage mismatch' "$OUT"/agent-*.log; then
+  echo "[e2e] incremental frames differ from full frames:"; grep -h 'damage mismatch' "$OUT"/agent-*.log | head; exit 1
+fi
 if grep -qE 'ERROR: AddressSanitizer|runtime error:' "$OUT"/agent-*.log; then
   echo "[e2e] sanitizer reports in agent logs"; exit 1
 fi

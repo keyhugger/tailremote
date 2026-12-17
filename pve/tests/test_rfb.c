@@ -208,8 +208,12 @@ static void test_protocol(void) {
     uint8_t *buf = NULL;
     size_t cap = 0;
     uint32_t w = 0, h = 0;
-    CHECK(tr_rfb_copy_frame(r, &buf, &cap, &w, &h) >= 1);
+    tr_damage_view_t view = { 0 };
+    CHECK(tr_rfb_copy_frame(r, &buf, &cap, &w, &h, &view) >= 1);
     CHECK(w == 64 && h == 32);
+    CHECK(!view.valid); /* first copy through a view: full */
+    tr_rfb_copy_frame(r, &buf, &cap, &w, &h, &view);
+    CHECK(view.valid && view.y0 == view.y1); /* nothing written since */
     /* pixel (20,5) raw: B=x G=y R=0xAA */
     CHECK(buf[(5 * 64 + 20) * 4 + 0] == 20 && buf[(5 * 64 + 20) * 4 + 1] == 5 && buf[(5 * 64 + 20) * 4 + 2] == 0xAA);
     /* CopyRect moved (1,2) -> (9,2): blue channel carries the source x */
@@ -219,8 +223,9 @@ static void test_protocol(void) {
     CHECK(tr_rfb_key(r, 'a', 0x1e, true) == 0);
     CHECK(tr_rfb_request_resize(r, 1280, 720) == 0);
     wait_seq(r, 2);
-    tr_rfb_copy_frame(r, &buf, &cap, &w, &h);
+    tr_rfb_copy_frame(r, &buf, &cap, &w, &h, &view);
     CHECK(w == 100 && h == 50);
+    CHECK(!view.valid); /* resized: full */
     pthread_join(t, NULL);
 
     CHECK(s.ptr_msg[0] == 5 && s.ptr_msg[1] == 0x05 && r16(s.ptr_msg + 2) == 10 && r16(s.ptr_msg + 4) == 20);

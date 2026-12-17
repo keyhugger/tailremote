@@ -44,6 +44,10 @@ typedef struct {
     /* Bilinear scaler state (only used when frame size != encode size). */
     tr_yuv_scaler_t *scaler;
     tr_yuv_impl_t yuv_impl;
+    /* Geometry of the frame the picture currently holds, for damage-limited conversion. */
+    bool pic_valid;
+    uint32_t pic_fw, pic_fh, pic_stride;
+    bool pic_bgr, pic_invert;
 } tr_x264_ctx_t;
 
 static double mono_ms(void) {
@@ -234,11 +238,50 @@ int tr_x264_encode(void *ctx, const tr_frame_t *frame, bool force_idr) {
     const x264_image_t *img = &enc->pic.img;
     const tr_i420_t dst = { img->plane[0], img->plane[1], img->plane[2],
                             img->i_stride[0], img->i_stride[1], img->i_stride[2] };
-    if (tr_rgb32_frame_to_i420(&enc->scaler, enc->yuv_impl, src, frame->width, frame->height, stride, enc->width,
-                               enc->height, bgr, y_invert, &dst) != 0) {
+    /* The picture persists between frames (x264 copies its input), so with a damage hint for
+     * the same geometry only the changed rows need converting. */
+    const bool partial = frame->damage_valid && enc->pic_valid && enc->pic_fw == frame->width &&
+                         enc->pic_fh == frame->height && enc->pic_stride == stride && enc->pic_bgr == bgr &&
+                         enc->pic_invert == y_invert;
+    const uint32_t sy0 = partial ? frame->damage_y0 : 0u;
+    const uint32_t sy1 = partial ? frame->damage_y1 : frame->height;
+    enc->pic_valid = false;
+    if (tr_rgb32_frame_to_i420_rows(&enc->scaler, enc->yuv_impl, src, frame->width, frame->height, stride,
+                                    enc->width, enc->height, bgr, y_invert, &dst, sy0, sy1) != 0) {
         pthread_mutex_unlock(&enc->lock);
         return -1;
     }
+    if (partial && getenv("TR_DAMAGE_VERIFY")) {
+        /* Test/debug aid: the partially updated picture must equal a full conversion. */
+        uint8_t *chk = (uint8_t *)malloc((size_t)enc->width * enc->height * 3u / 2u);
+        if (chk) {
+            const tr_i420_t full = { chk, chk + (size_t)enc->width * enc->height,
+                                     chk + (size_t)enc->width * enc->height * 5u / 4u, (int)enc->width,
+                                     (int)enc->width / 2, (int)enc->width / 2 };
+            tr_yuv_scaler_t *sc = NULL;
+            if (tr_rgb32_frame_to_i420(&sc, enc->yuv_impl, src, frame->width, frame->height, stride, enc->width,
+                                       enc->height, bgr, y_invert, &full) == 0) {
+                for (uint32_t y = 0; y < enc->height; ++y) {
+                    if (memcmp(full.y + (size_t)y * full.y_stride, dst.y + (size_t)y * dst.y_stride, enc->width) ||
+                        memcmp(full.u + (size_t)(y / 2u) * full.u_stride, dst.u + (size_t)(y / 2u) * dst.u_stride,
+                               enc->width / 2u) ||
+                        memcmp(full.v + (size_t)(y / 2u) * full.v_stride, dst.v + (size_t)(y / 2u) * dst.v_stride,
+                               enc->width / 2u)) {
+                        fprintf(stderr, "[x264] damage mismatch at picture row %u (source rows %u..%u)\n", y, sy0, sy1);
+                        break;
+                    }
+                }
+            }
+            tr_yuv_scaler_destroy(sc);
+            free(chk);
+        }
+    }
+    enc->pic_valid = true;
+    enc->pic_fw = frame->width;
+    enc->pic_fh = frame->height;
+    enc->pic_stride = stride;
+    enc->pic_bgr = bgr;
+    enc->pic_invert = y_invert;
 
     enc->pic.i_pts = frame->pts_us;
     enc->pic.i_type = force_idr ? X264_TYPE_IDR : X264_TYPE_AUTO;

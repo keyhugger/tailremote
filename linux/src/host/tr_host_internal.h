@@ -80,6 +80,7 @@ typedef struct tr_session {
     int64_t first_audio_pts_us;
     uint32_t last_pointer_seq;
     atomic_int cursor_state; /* last TR_CURSOR_* reported by capture */
+    atomic_bool damage_gap;  /* a captured frame never reached the encoder: next one is full */
 } tr_session_t;
 
 struct tr_host {

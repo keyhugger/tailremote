@@ -53,7 +53,10 @@ static void send_cursor_embedded(tr_session_t *s, bool embedded) {
 static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !frame || frame->width == 0 || frame->height == 0) return;
-    if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
+    if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) {
+        atomic_store(&s->damage_gap, true);
+        return;
+    }
     if (frame->cursor_state != TR_CURSOR_UNREPORTED &&
         atomic_exchange(&s->cursor_state, frame->cursor_state) != frame->cursor_state && s->rtc) {
         /* The source drew (or stopped drawing) the pointer into the picture: let the viewer
@@ -87,6 +90,7 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
         s->enc = tr_encoder_create(&ecfg, on_encoded_packet, s);
         if (!s->enc) {
             snprintf(s->last_error, sizeof(s->last_error), "Hardware encoder initialization failed");
+            atomic_store(&s->damage_gap, true);
             pthread_mutex_unlock(&s->media_mu);
             return;
         }
@@ -99,6 +103,14 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     }
 
     bool idr = atomic_exchange(&s->force_idr, false);
+    /* Damage hints are relative to the previous captured frame: only usable if that one was
+     * encoded too. */
+    tr_frame_t full;
+    if (atomic_exchange(&s->damage_gap, false) && frame->damage_valid) {
+        full = *frame;
+        full.damage_valid = false;
+        frame = &full;
+    }
     if (tr_encoder_encode(s->enc, frame, idr) != 0) {
         if (frame->is_dmabuf && s->cap) {
             atomic_store(&s->capture_dmabuf, false);

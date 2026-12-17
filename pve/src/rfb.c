@@ -38,6 +38,7 @@ struct tr_rfb {
     uint8_t *fb;
     uint32_t w;
     uint32_t h;
+    tr_damage_t dmg; /* rows written, for consumers' incremental copies (fb_mu) */
     atomic_uint_fast64_t seq;
 
     pthread_mutex_t wr_mu;
@@ -326,7 +327,7 @@ tr_rfb_t *tr_rfb_handshake(int fd, const char *password, int timeout_ms, char *e
         goto fail;
     }
     rfb->fb = (uint8_t *)calloc((size_t)rfb->w * rfb->h, 4);
-    if (!rfb->fb) {
+    if (!rfb->fb || tr_damage_reset(&rfb->dmg, rfb->h) != 0) {
         snprintf(err, err_cap, "out of memory");
         goto fail;
     }
@@ -340,6 +341,7 @@ fail:
     pthread_mutex_destroy(&rfb->fb_mu);
     pthread_mutex_destroy(&rfb->wr_mu);
     free(rfb->fb);
+    tr_damage_free(&rfb->dmg);
     free(rfb);
     return NULL;
 }
@@ -360,6 +362,11 @@ static int resize_fb(tr_rfb_t *rfb, uint32_t w, uint32_t h) {
     uint8_t *nfb = (uint8_t *)calloc((size_t)w * h, 4);
     if (!nfb) return -1;
     pthread_mutex_lock(&rfb->fb_mu);
+    if (tr_damage_reset(&rfb->dmg, h) != 0) {
+        pthread_mutex_unlock(&rfb->fb_mu);
+        free(nfb);
+        return -1;
+    }
     free(rfb->fb);
     rfb->fb = nfb;
     rfb->w = w;
@@ -383,6 +390,7 @@ static int handle_raw(tr_rfb_t *rfb, uint16_t x, uint16_t y, uint16_t w, uint16_
             memcpy(rfb->fb + (size_t)(y + r) * stride + (size_t)x * 4u,
                    rfb->rect_buf + (size_t)r * row, (size_t)cw * 4u);
         }
+        tr_damage_mark(&rfb->dmg, y, (int64_t)y + ch);
     }
     pthread_mutex_unlock(&rfb->fb_mu);
     return 0;
@@ -406,6 +414,7 @@ static int handle_copyrect(tr_rfb_t *rfb, uint16_t x, uint16_t y, uint16_t w, ui
                 memmove(rfb->fb + (size_t)(y + r) * stride + (size_t)x * 4u,
                         rfb->fb + (size_t)(sy + r) * stride + (size_t)sx * 4u, len);
         }
+        tr_damage_mark(&rfb->dmg, y, (int64_t)y + h);
     }
     pthread_mutex_unlock(&rfb->fb_mu);
     return 0;
@@ -535,6 +544,7 @@ void tr_rfb_destroy(tr_rfb_t *rfb) {
     pthread_mutex_destroy(&rfb->wr_mu);
     free(rfb->fb);
     free(rfb->rect_buf);
+    tr_damage_free(&rfb->dmg);
     free(rfb);
 }
 
@@ -560,10 +570,12 @@ uint64_t tr_rfb_seq(const tr_rfb_t *rfb) {
     return rfb ? atomic_load(&((tr_rfb_t *)rfb)->seq) : 0;
 }
 
-uint64_t tr_rfb_copy_frame(tr_rfb_t *rfb, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h) {
+uint64_t tr_rfb_copy_frame(tr_rfb_t *rfb, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h,
+                           tr_damage_view_t *view) {
     if (!rfb || !dst || !dst_cap) return 0;
     pthread_mutex_lock(&rfb->fb_mu);
     size_t need = (size_t)rfb->w * rfb->h * 4u;
+    bool full = !view || tr_damage_needs_full(&rfb->dmg, view, rfb->w, rfb->h) || !*dst;
     if (*dst_cap < need) {
         uint8_t *n = (uint8_t *)realloc(*dst, need);
         if (!n) {
@@ -573,7 +585,25 @@ uint64_t tr_rfb_copy_frame(tr_rfb_t *rfb, uint8_t **dst, size_t *dst_cap, uint32
         *dst = n;
         *dst_cap = need;
     }
-    memcpy(*dst, rfb->fb, need);
+    if (full) {
+        memcpy(*dst, rfb->fb, need);
+    } else {
+        /* Only rows written since this consumer's last copy. */
+        const size_t stride = (size_t)rfb->w * 4u;
+        uint32_t y0 = UINT32_MAX, y1 = 0;
+        for (uint32_t y = 0; y < rfb->h; ++y) {
+            if (!tr_damage_row_dirty(&rfb->dmg, view, y)) continue;
+            memcpy(*dst + y * stride, rfb->fb + y * stride, stride);
+            if (y0 == UINT32_MAX) y0 = y;
+            y1 = y + 1u;
+        }
+        if (y0 == UINT32_MAX) y0 = y1 = 0;
+        tr_damage_commit(&rfb->dmg, view, rfb->w, rfb->h, true, y0, y1);
+        if (tr_damage_verify_enabled() && memcmp(*dst, rfb->fb, need) != 0) {
+            fprintf(stderr, "[rfb] damage mismatch: incremental copy differs from the framebuffer\n");
+        }
+    }
+    if (full && view) tr_damage_commit(&rfb->dmg, view, rfb->w, rfb->h, false, 0, rfb->h);
     if (w) *w = rfb->w;
     if (h) *h = rfb->h;
     uint64_t seq = atomic_load(&rfb->seq);

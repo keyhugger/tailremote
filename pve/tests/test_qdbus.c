@@ -348,6 +348,26 @@ static GVariant *acall(fake_t *f, const char *method, GVariant *args) {
                                        "org.qemu.Display1.AudioOutListener", method, args, NULL, 0, 3000, NULL, NULL);
 }
 
+/* Every frame copy in this test goes through a damage view (incremental, as the capture does)
+ * and is checked against a plain full copy of the same state. */
+static tr_damage_view_t g_view;
+static uint8_t *g_full;
+static size_t g_full_cap;
+static int g_incremental_mismatch;
+
+static uint64_t copy_both(tr_qdbus_t *q, uint8_t **buf, size_t *cap, uint32_t *w, uint32_t *h, bool *cur) {
+    uint64_t s = tr_qdbus_copy_frame(q, buf, cap, w, h, cur, &g_view);
+    uint32_t fw = 0, fh = 0;
+    bool fc = false;
+    uint64_t s2 = tr_qdbus_copy_frame(q, &g_full, &g_full_cap, &fw, &fh, &fc, NULL);
+    if ((s != 0) != (s2 != 0)) g_incremental_mismatch++;
+    if (s && s2 && (fw != *w || fh != *h || fc != *cur || memcmp(*buf, g_full, (size_t)fw * fh * 4u) != 0)) {
+        fprintf(stderr, "  incremental copy differs from full copy (%ux%u)\n", fw, fh);
+        g_incremental_mismatch++;
+    }
+    return s;
+}
+
 #define FMT_X8R8G8B8 0x20020888u
 #define FMT_R5G6B5 0x10020565u
 
@@ -418,8 +438,11 @@ int main(void) {
     size_t cap = 0;
     uint32_t w = 0, h = 0;
     bool cur = false;
-    CHECK(tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur) > 0);
+    CHECK(copy_both(q, &buf, &cap, &w, &h, &cur) > 0);
     CHECK(w == W && h == H && buf[0] == 0x11 && buf[(W * H - 1) * 4] == 0x11);
+    CHECK(!g_view.valid); /* first copy through a view: full */
+    copy_both(q, &buf, &cap, &w, &h, &cur);
+    CHECK(g_view.valid && g_view.y0 == g_view.y1); /* nothing changed since */
 
     /* Guest draws into the shared map; UpdateMap only announces the damage. */
     uint8_t *m = mmap(NULL, mapsz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -428,9 +451,10 @@ int main(void) {
     r = lcall(&f, "org.qemu.Display1.Listener.Unix.Map", "UpdateMap", g_variant_new("(iiii)", 7, 5, 1, 1), NULL, &e);
     if (r) g_variant_unref(r);
     CHECK(wait_seq_above(q, s0) > s0);
-    tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
     const uint8_t *got = buf + ((size_t)5 * W + 7) * 4;
     CHECK(got[0] == 0x30 && got[1] == 0x20 && got[2] == 0x10);
+    CHECK(g_view.valid && g_view.y0 == 5 && g_view.y1 == 6);
     munmap(m, mapsz);
     close(mfd);
 
@@ -459,8 +483,32 @@ int main(void) {
     if (r) g_variant_unref(r);
     wait_seq_above(q, s0);
     CHECK(strcmp(tr_qdbus_transport(q), "inline") == 0);
-    tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
     CHECK(w == 16 && h == 8 && buf[2] == 0xff && buf[1] == 0 && buf[0] == 0);
+    CHECK(!g_view.valid); /* new scanout: full */
+    /* Same-size Scanout with one row changed (how QEMU 8 presents virtio-gpu frames): only
+     * that row is reported as damaged. */
+    pix565[3 * 16 + 5] = 0x001F; /* blue pixel in row 3 */
+    s0 = tr_qdbus_seq(q);
+    r = lcall(&f, "org.qemu.Display1.Listener", "Scanout",
+              g_variant_new("(uuuu@ay)", 16u, 8u, 32u, FMT_R5G6B5,
+                            g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pix565, sizeof(pix565), 1)),
+              NULL, &e);
+    if (r) g_variant_unref(r);
+    wait_seq_above(q, s0);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
+    CHECK(g_view.valid && g_view.y0 == 3 && g_view.y1 == 4);
+    CHECK(buf[(3 * 16 + 5) * 4] == 0xff && buf[(3 * 16 + 5) * 4 + 2] == 0);
+    pix565[3 * 16 + 5] = 0xF800;
+    s0 = tr_qdbus_seq(q);
+    r = lcall(&f, "org.qemu.Display1.Listener", "Scanout",
+              g_variant_new("(uuuu@ay)", 16u, 8u, 32u, FMT_R5G6B5,
+                            g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pix565, sizeof(pix565), 1)),
+              NULL, &e);
+    if (r) g_variant_unref(r);
+    wait_seq_above(q, s0);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
+    CHECK(g_view.valid && g_view.y0 == 3 && g_view.y1 == 4);
 
     /* Inline damage update in another format, clipped to the framebuffer. */
     uint8_t rect[4 * 4 * 4];
@@ -472,9 +520,10 @@ int main(void) {
               NULL, &e);
     if (r) g_variant_unref(r);
     wait_seq_above(q, s0);
-    tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
     got = buf + ((size_t)7 * 16 + 15) * 4;
     CHECK(got[0] == 0xff && got[2] == 0); /* blue */
+    CHECK(g_view.valid && g_view.y0 == 6 && g_view.y1 == 8); /* clipped to the picture */
 
     /* ---- hardware cursor ---- */
     uint8_t cimg[4 * 4 * 4];
@@ -488,14 +537,30 @@ int main(void) {
     r = lcall(&f, "org.qemu.Display1.Listener", "MouseSet", g_variant_new("(iii)", 3, 3, 1), NULL, &e);
     if (r) g_variant_unref(r);
     wait_seq_above(q, s0);
-    tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
     CHECK(cur);
     got = buf + ((size_t)3 * 16 + 3) * 4; /* hotspot (1,1) at (3,3) -> cursor covers 2..5 */
     CHECK(got[1] == 0xff && got[2] == 0);
+    CHECK(g_view.valid && g_view.y0 == 2 && g_view.y1 == 6);
+    /* Content under the cursor changes: all cursor rows are recopied and blended once. */
+    {
+        uint8_t one[4] = { 0x40, 0x40, 0x40, 0 };
+        s0 = tr_qdbus_seq(q);
+        r = lcall(&f, "org.qemu.Display1.Listener", "Update",
+                  g_variant_new("(iiiiuu@ay)", 10, 4, 1, 1, 4u, FMT_X8R8G8B8,
+                                g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, one, sizeof(one), 1)),
+                  NULL, &e);
+        if (r) g_variant_unref(r);
+        wait_seq_above(q, s0);
+        copy_both(q, &buf, &cap, &w, &h, &cur);
+        CHECK(g_view.valid && g_view.y0 == 2 && g_view.y1 == 6);
+        got = buf + ((size_t)3 * 16 + 3) * 4;
+        CHECK(got[1] == 0xff && got[2] == 0); /* opaque cursor pixel, not blended twice */
+    }
     r = lcall(&f, "org.qemu.Display1.Listener", "MouseSet", g_variant_new("(iii)", 3, 3, 0), NULL, &e);
     if (r) g_variant_unref(r);
     usleep(50000);
-    tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur);
+    copy_both(q, &buf, &cap, &w, &h, &cur);
     CHECK(!cur);
     got = buf + ((size_t)3 * 16 + 3) * 4;
     CHECK(got[2] == 0xff && got[1] == 0); /* red background again */
@@ -535,7 +600,7 @@ int main(void) {
     r = lcall(&f, "org.qemu.Display1.Listener", "Disable", NULL, NULL, &e);
     if (r) g_variant_unref(r);
     usleep(50000);
-    CHECK(tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur) == 0);
+    CHECK(copy_both(q, &buf, &cap, &w, &h, &cur) == 0);
     tr_qdbus_size(q, &w, &h);
     CHECK(w == 0 && h == 0);
 
@@ -624,6 +689,9 @@ int main(void) {
     r = acall(&f, "Init", g_variant_new("(tybbuyuub)", (guint64)3, (guchar)24, TRUE, FALSE, 48000u, (guchar)2, 6u, 288000u, FALSE));
     CHECK(r == NULL);
     if (r) g_variant_unref(r);
+
+    CHECK(g_incremental_mismatch == 0);
+    free(g_full);
 
     /* ---- QEMU goes away ---- */
     g_dbus_connection_close_sync(f.conn, NULL, NULL);

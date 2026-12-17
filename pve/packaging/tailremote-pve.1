@@ -107,6 +107,10 @@ keeps the preset's own value.
 RGB to YUV conversion path:
 .BR scalar ", " sse2 " or " avx2
 (default: the best the CPU supports).
+.TP
+.B TR_PVE_NO_DAMAGE
+Set to 1 to copy and convert whole frames instead of only the rows that changed (for
+troubleshooting; costs more CPU).
 .SH FILES
 .TP
 .I /etc/default/tailremote-pve

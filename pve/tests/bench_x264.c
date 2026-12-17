@@ -214,11 +214,58 @@ static void encode(int frames) {
     }
 }
 
+/* A 160x120 box moving over a static desktop (a dragged window, an animation): the capture
+ * reports which rows changed, so only those are converted. Same frames with and without the
+ * hint. */
+static void damage(int frames) {
+    printf("\nDamage-limited conversion: 160x120 box moving over a static picture (%d frames, 60 fps)\n", frames);
+    printf("%-21s %-12s %8s %8s\n", "case", "rows", "avg ms", "cores");
+    const uint32_t sizes[][2] = { { 1280, 800 }, { 1920, 1080 } };
+    for (size_t c = 0; c < 2; ++c) {
+        uint32_t W = sizes[c][0], H = sizes[c][1];
+        for (int hint = 0; hint < 2; ++hint) {
+            acc_t a = { 0 };
+            tr_encoder_cfg_t cfg = { .codec = TR_CODEC_H264, .width = W, .height = H, .fps = 60,
+                                     .bitrate_bps = 8000000u, .h264_profile_idc = 100 };
+            void *enc = tr_x264_create(&cfg, on_pkt, &a);
+            if (!enc) return;
+            uint8_t *buf = malloc((size_t)W * H * 4);
+            draw(buf, W, H, 0);
+            tr_frame_t fr = { .width = W, .height = H, .stride = W * 4, .drm_format = 0x34325258, .shm_data = buf,
+                              .shm_size = (size_t)W * H * 4, .dmabuf_fd = -1 };
+            double cpu_ms = 0.0;
+            int bx = 0, by = 0, dx = 9, dy = 5;
+            for (int i = 0; i < frames; ++i) {
+                int ox = bx, oy = by;
+                bx += dx; by += dy;
+                if (bx < 0 || bx + 160 > (int)W) { dx = -dx; bx += 2 * dx; }
+                if (by < 0 || by + 120 > (int)H) { dy = -dy; by += 2 * dy; }
+                for (int y = oy; y < oy + 120; ++y) memset(buf + ((size_t)y * W + (size_t)ox) * 4, 0x30, 160 * 4);
+                for (int y = by; y < by + 120; ++y) memset(buf + ((size_t)y * W + (size_t)bx) * 4, 0xc0 + (i & 31), 160 * 4);
+                fr.damage_valid = hint && i > 0;
+                fr.damage_y0 = (uint32_t)(oy < by ? oy : by);
+                fr.damage_y1 = (uint32_t)(oy > by ? oy : by) + 120u;
+                fr.pts_us = (int64_t)i * 1000000 / 60;
+                double c0 = now_ms(CLOCK_PROCESS_CPUTIME_ID);
+                tr_x264_encode(enc, &fr, i == 0);
+                cpu_ms += now_ms(CLOCK_PROCESS_CPUTIME_ID) - c0;
+            }
+            char name[32];
+            snprintf(name, sizeof(name), "%ux%u", W, H);
+            printf("%-21s %-12s %8.2f %8.3f\n", name, hint ? "changed only" : "all", a.ms_total / (a.n ? a.n : 1),
+                   cpu_ms / frames * 60.0 / 1000.0);
+            tr_x264_destroy(enc);
+            free(buf);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     int frames = argc > 1 ? atoi(argv[1]) : 150;
     if (frames < 4) frames = 4;
-    const char *only = getenv("BENCH_ONLY"); /* "stages" or "encode" */
+    const char *only = getenv("BENCH_ONLY"); /* "stages", "encode" or "damage" */
     if (!only || strcmp(only, "encode") != 0) stages(frames);
     if (!only || strcmp(only, "stages") != 0) encode(frames);
+    if (!only || strcmp(only, "damage") == 0) damage(frames * 2);
     return 0;
 }

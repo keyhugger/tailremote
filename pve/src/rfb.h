@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "damage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,9 +51,12 @@ const char *tr_rfb_name(const tr_rfb_t *rfb);
 
 /*
  * Copy the framebuffer under lock into *dst (grown with realloc as needed, stride = w*4).
+ * With a view, *dst must still hold what the previous copy through that view left there: only
+ * rows changed since then are copied, and the view reports which (see damage.h).
  * Returns the update sequence number the copy corresponds to (0 = no frame received yet).
  */
-uint64_t tr_rfb_copy_frame(tr_rfb_t *rfb, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h);
+uint64_t tr_rfb_copy_frame(tr_rfb_t *rfb, uint8_t **dst, size_t *dst_cap, uint32_t *w, uint32_t *h,
+                           tr_damage_view_t *view);
 
 /* Sequence number of the latest complete update (cheap, lock-free). */
 uint64_t tr_rfb_seq(const tr_rfb_t *rfb);

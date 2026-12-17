@@ -39,6 +39,7 @@ struct tr_capture {
     bool show_cursor;
     uint8_t *buf;
     size_t cap;
+    tr_damage_view_t view; /* what buf holds, for incremental copies */
 };
 
 static int64_t now_us(void) {
@@ -101,7 +102,17 @@ int tr_capture_set_display_size(const char *display_id, int width, int height) {
 static void deliver(tr_capture_t *cap) {
     uint32_t w = 0, h = 0;
     bool cursor_drawn = false;
-    if (tr_vm_copy_frame(cap->conn, &cap->buf, &cap->cap, &w, &h, &cursor_drawn) == 0 || w == 0 || h == 0) return;
+    /* TR_PVE_NO_DAMAGE=1: always copy and convert whole frames (A/B measurements, debugging). */
+    static int no_damage = -1;
+    if (no_damage < 0) {
+        const char *e = getenv("TR_PVE_NO_DAMAGE");
+        no_damage = e && e[0] && strcmp(e, "0") != 0;
+    }
+    if (tr_vm_copy_frame(cap->conn, &cap->buf, &cap->cap, &w, &h, &cursor_drawn, no_damage ? NULL : &cap->view) == 0 ||
+        w == 0 ||
+        h == 0) {
+        return;
+    }
     tr_frame_t f;
     memset(&f, 0, sizeof(f));
     f.width = w;
@@ -113,6 +124,10 @@ static void deliver(tr_capture_t *cap) {
     f.shm_size = (size_t)w * h * 4u;
     f.pts_us = now_us();
     f.cursor_state = cursor_drawn ? TR_CURSOR_IN_FRAME : TR_CURSOR_NOT_IN_FRAME;
+    /* Rows that differ from the previous frame, so the encoder can skip converting the rest. */
+    f.damage_valid = !no_damage && cap->view.valid;
+    f.damage_y0 = cap->view.y0;
+    f.damage_y1 = cap->view.y1;
     cap->on_frame(&f, cap->userdata);
 }
 

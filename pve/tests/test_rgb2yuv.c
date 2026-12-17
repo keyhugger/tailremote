@@ -223,6 +223,55 @@ static void test_crop(uint32_t fw, uint32_t fh) {
     free(src);
 }
 
+/*
+ * Damage-limited conversion: a picture kept from the previous frame and updated for changed
+ * source rows [y0, y1) only must equal a full conversion of the new frame (crop and scale
+ * paths, both orientations), and nothing outside the picture may be written.
+ */
+static void test_damage(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh) {
+    size_t stride = (size_t)fw * 4u + 8u;
+    uint8_t *src = (uint8_t *)malloc(stride * fh);
+    for (int inv = 0; inv < 2; ++inv) {
+        for (int i = 0; i < g_nimpl; ++i) {
+            fill(src, stride * fh, fw, fh, stride, PAT_RANDOM);
+            planes_t kept, full;
+            planes_init(&kept, dw, dh);
+            planes_init(&full, dw, dh);
+            tr_yuv_scaler_t *sc = NULL;
+            CHECK(tr_rgb32_frame_to_i420(&sc, g_impls[i], src, fw, fh, stride, dw, dh, false, inv, &kept.img) == 0,
+                  "damage rc");
+            for (int round = 0; round < 40; ++round) {
+                uint32_t y0 = rnd() % fh, y1;
+                switch (round % 5) {
+                case 0: y1 = y0 + 1u; break;                     /* one row (a cursor line) */
+                case 1: y0 = 0; y1 = 1u + rnd() % 3u; break;     /* top edge */
+                case 2: y1 = fh; y0 = fh - 1u - rnd() % (fh < 3u ? fh : 3u); break; /* bottom edge */
+                case 3: y1 = y0; break;                          /* nothing changed */
+                default: y1 = y0 + 1u + rnd() % fh; break;
+                }
+                if (y1 > fh) y1 = fh;
+                for (uint32_t y = y0; y < y1; ++y)
+                    for (uint32_t x = 0; x < fw * 4u; ++x) src[(size_t)y * stride + x] = (uint8_t)rnd();
+                CHECK(tr_rgb32_frame_to_i420_rows(&sc, g_impls[i], src, fw, fh, stride, dw, dh, false, inv, &kept.img,
+                                                  y0, y1) == 0,
+                      "damage rows rc");
+                memset(full.mem, GUARD, full.ysz + 2u * full.csz + 3u);
+                tr_yuv_scaler_t *sc2 = NULL;
+                CHECK(tr_rgb32_frame_to_i420(&sc2, g_impls[i], src, fw, fh, stride, dw, dh, false, inv, &full.img) == 0,
+                      "damage full rc");
+                tr_yuv_scaler_destroy(sc2);
+                CHECK(planes_cmp(&kept, &full, dw, dh) == 0, "damage %s %ux%u -> %ux%u inv=%d rows %u..%u",
+                      tr_yuv_impl_name(g_impls[i]), fw, fh, dw, dh, inv, y0, y1);
+                g_checked++;
+            }
+            tr_yuv_scaler_destroy(sc);
+            free(kept.mem);
+            free(full.mem);
+        }
+    }
+    free(src);
+}
+
 int main(void) {
     const tr_yuv_impl_t all[] = { TR_YUV_IMPL_SCALAR, TR_YUV_IMPL_SSE2, TR_YUV_IMPL_AVX2 };
     for (size_t i = 0; i < 3; ++i) {
@@ -254,6 +303,13 @@ int main(void) {
 
     const uint32_t crops[][2] = { { 801, 601 }, { 801, 600 }, { 800, 601 }, { 3, 3 }, { 35, 17 } };
     for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); ++i) test_crop(crops[i][0], crops[i][1]);
+
+    const struct { uint32_t fw, fh, dw, dh; } dmg[] = {
+        { 64, 48, 64, 48 },   { 65, 49, 64, 48 },   { 96, 54, 64, 36 },  { 64, 36, 96, 54 },
+        { 97, 33, 50, 18 },   { 33, 97, 18, 50 },   { 7, 1, 4, 2 },      { 1, 7, 2, 4 },
+        { 3, 3, 2, 2 },       { 1920, 1080, 1280, 720 },
+    };
+    for (size_t i = 0; i < sizeof(dmg) / sizeof(dmg[0]); ++i) test_damage(dmg[i].fw, dmg[i].fh, dmg[i].dw, dmg[i].dh);
 
     if (g_fail) {
         fprintf(stderr, "test_rgb2yuv: %d of %ld comparisons FAILED\n", g_fail, g_checked);

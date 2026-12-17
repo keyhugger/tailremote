@@ -75,9 +75,11 @@ void tr_vm_release(tr_vm_conn_t *conn);
 uint64_t tr_vm_wait_update(tr_vm_conn_t *conn, uint64_t last_seq, int timeout_ms);
 
 /* Copy the current picture as XRGB8888. *cursor_drawn reports whether the guest pointer was
- * blended in (D-Bus hardware cursor). Returns 0 when there is no picture yet. */
+ * blended in (D-Bus hardware cursor). With a view (NULL for a plain full copy), only rows
+ * changed since the last copy through it are copied into *dst, which must still hold that copy;
+ * the view reports the changed rows (damage.h). Returns 0 when there is no picture yet. */
 uint64_t tr_vm_copy_frame(tr_vm_conn_t *conn, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
-                          bool *cursor_drawn);
+                          bool *cursor_drawn, tr_damage_view_t *view);
 
 /* Current geometry (0x0 when disconnected). */
 void tr_vm_size(tr_vm_conn_t *conn, uint32_t *w, uint32_t *h);

@@ -70,6 +70,20 @@ int tr_rgb32_frame_to_i420(tr_yuv_scaler_t **sc, tr_yuv_impl_t impl, const uint8
                            uint32_t fh, size_t stride, uint32_t dw, uint32_t dh, bool bgr_order,
                            bool y_invert, const tr_i420_t *dst);
 
+/*
+ * Partial update of a picture produced by tr_rgb32_frame_to_i420() from a frame of the same
+ * geometry: only source rows [sy0, sy1) changed, so only the picture rows that read them are
+ * recomputed (every row a full conversion could change; the result is identical). Returns 0 or -1.
+ */
+int tr_rgb32_frame_to_i420_rows(tr_yuv_scaler_t **sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t fw,
+                                uint32_t fh, size_t stride, uint32_t dw, uint32_t dh, bool bgr_order,
+                                bool y_invert, const tr_i420_t *dst, uint32_t sy0, uint32_t sy1);
+
+/* Picture rows [*oy0, *oy1) (even-aligned; empty when equal) that depend on source rows
+ * [sy0, sy1) of an fw x fh frame converted to dw x dh. Returns 0, or -1 on bad geometry. */
+int tr_rgb32_frame_rows_to_i420_rows(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, bool y_invert,
+                                     uint32_t sy0, uint32_t sy1, uint32_t *oy0, uint32_t *oy1);
+
 /* Scale only (32bpp out, X byte = 0, dst stride dstride); exposed for tests and benchmarks. */
 int tr_rgb32_scale(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t sw, uint32_t sh,
                    size_t sstride, uint8_t *dst, uint32_t dw, uint32_t dh, size_t dstride);

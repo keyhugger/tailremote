@@ -44,6 +44,12 @@ typedef struct {
     bool is_settle;         /* true for post-stop static refinement frames */
     bool y_invert;
     uint8_t cursor_state;   /* TR_CURSOR_* */
+    /* Optional damage hint: when damage_valid, only rows [damage_y0, damage_y1) differ from the
+     * previous frame this capture delivered (none when equal). Encoders that keep their input
+     * picture between frames may convert just those rows; others ignore it. */
+    bool damage_valid;
+    uint32_t damage_y0;
+    uint32_t damage_y1;
 } tr_frame_t;
 
 typedef void (*tr_frame_cb)(const tr_frame_t *frame, void *userdata);

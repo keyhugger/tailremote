@@ -123,18 +123,23 @@ static const tr_yuv_kernels_t *kernels_for(tr_yuv_impl_t impl) {
 
 /* ---------- conversion driver ---------- */
 
-void tr_rgb32_to_i420(tr_yuv_impl_t impl, const uint8_t *src, size_t stride, uint32_t w, uint32_t h,
-                      bool bgr_order, bool y_invert, const tr_i420_t *dst) {
-    const tr_yuv_kernels_t *k = kernels_for(impl);
-    w &= ~1u;
-    h &= ~1u;
-    for (uint32_t y = 0; y < h; y += 2) {
+/* Output rows [ybeg, yend) (both even) of a w x h conversion. */
+static void convert_rows(const tr_yuv_kernels_t *k, const uint8_t *src, size_t stride, uint32_t w, uint32_t h,
+                         bool bgr_order, bool y_invert, const tr_i420_t *dst, uint32_t ybeg, uint32_t yend) {
+    for (uint32_t y = ybeg; y < yend; y += 2) {
         uint32_t sy0 = y_invert ? h - 1u - y : y;
         uint32_t sy1 = y_invert ? h - 2u - y : y + 1u;
         k->row2(src + (size_t)sy0 * stride, src + (size_t)sy1 * stride, dst->y + (size_t)y * dst->y_stride,
                 dst->y + (size_t)(y + 1u) * dst->y_stride, dst->u + (size_t)(y / 2u) * dst->u_stride,
                 dst->v + (size_t)(y / 2u) * dst->v_stride, w, bgr_order);
     }
+}
+
+void tr_rgb32_to_i420(tr_yuv_impl_t impl, const uint8_t *src, size_t stride, uint32_t w, uint32_t h,
+                      bool bgr_order, bool y_invert, const tr_i420_t *dst) {
+    w &= ~1u;
+    h &= ~1u;
+    convert_rows(kernels_for(impl), src, stride, w, h, bgr_order, y_invert, dst, 0, h);
 }
 
 /* ---------- bilinear scaler ---------- */
@@ -197,9 +202,8 @@ static int scaler_prepare(tr_yuv_scaler_t *sc, uint32_t sw, uint32_t dw) {
     return 0;
 }
 
-/* Scaled row j (of dh) into out (dw pixels). */
-static void scale_row(tr_yuv_scaler_t *sc, const tr_yuv_kernels_t *k, const uint8_t *src, uint32_t sw,
-                      uint32_t sh, size_t sstride, uint32_t dh, uint32_t j, uint8_t *out) {
+/* First source row (tap) and its weight for scaled row j (of dh); the second tap is y0 + 1. */
+static uint32_t scale_tap(uint32_t sh, uint32_t dh, uint32_t j, uint32_t *wy_out) {
     const uint32_t fy_step = (uint32_t)(((uint64_t)sh << 16) / dh);
     uint32_t fy = j * fy_step + (fy_step >> 1);
     fy = fy > (1u << 15) ? fy - (1u << 15) : 0u;
@@ -207,6 +211,15 @@ static void scale_row(tr_yuv_scaler_t *sc, const tr_yuv_kernels_t *k, const uint
     if (y0 >= sh - 1u) y0 = sh > 1u ? sh - 2u : 0u;
     uint32_t wy = (fy >> 8) & 0xffu;
     if ((fy >> 16) >= sh - 1u) wy = 255u;
+    if (wy_out) *wy_out = wy;
+    return y0;
+}
+
+/* Scaled row j (of dh) into out (dw pixels). */
+static void scale_row(tr_yuv_scaler_t *sc, const tr_yuv_kernels_t *k, const uint8_t *src, uint32_t sw,
+                      uint32_t sh, size_t sstride, uint32_t dh, uint32_t j, uint8_t *out) {
+    uint32_t wy = 0;
+    uint32_t y0 = scale_tap(sh, dh, j, &wy);
     const uint8_t *r0 = src + (size_t)y0 * sstride;
     const uint8_t *r1 = sh > 1u ? r0 + sstride : r0;
     k->vblend(r0, r1, wy, sc->vbuf, sw * 4u);
@@ -224,9 +237,9 @@ int tr_rgb32_scale(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_t *src, 
     return 0;
 }
 
-int tr_rgb32_scale_to_i420(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t sw,
-                           uint32_t sh, size_t sstride, uint32_t dw, uint32_t dh, bool bgr_order,
-                           bool y_invert, const tr_i420_t *dst) {
+static int scale_to_i420_rows(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t sw,
+                              uint32_t sh, size_t sstride, uint32_t dw, uint32_t dh, bool bgr_order,
+                              bool y_invert, const tr_i420_t *dst, uint32_t ybeg, uint32_t yend) {
     if (!sc || !src || !dst || !sw || !sh) return -1;
     dw &= ~1u;
     dh &= ~1u;
@@ -241,7 +254,8 @@ int tr_rgb32_scale_to_i420(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_
     }
     const tr_yuv_kernels_t *k = kernels_for(impl);
     uint8_t *ra = sc->rows, *rb = sc->rows + row_bytes;
-    for (uint32_t y = 0; y < dh; y += 2) {
+    if (yend > dh) yend = dh;
+    for (uint32_t y = ybeg; y < yend; y += 2) {
         /* Same picture as scaling the whole frame first and then converting it with y_invert. */
         uint32_t j0 = y_invert ? dh - 1u - y : y;
         uint32_t j1 = y_invert ? dh - 2u - y : y + 1u;
@@ -254,17 +268,79 @@ int tr_rgb32_scale_to_i420(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_
     return 0;
 }
 
-int tr_rgb32_frame_to_i420(tr_yuv_scaler_t **sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t fw,
-                           uint32_t fh, size_t stride, uint32_t dw, uint32_t dh, bool bgr_order,
+int tr_rgb32_scale_to_i420(tr_yuv_scaler_t *sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t sw,
+                           uint32_t sh, size_t sstride, uint32_t dw, uint32_t dh, bool bgr_order,
                            bool y_invert, const tr_i420_t *dst) {
+    return scale_to_i420_rows(sc, impl, src, sw, sh, sstride, dw, dh, bgr_order, y_invert, dst, 0, dh & ~1u);
+}
+
+static bool is_crop(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh) {
+    return fw >= dw && fh >= dh && fw - dw <= 1u && fh - dh <= 1u;
+}
+
+int tr_rgb32_frame_rows_to_i420_rows(uint32_t fw, uint32_t fh, uint32_t dw, uint32_t dh, bool y_invert,
+                                     uint32_t sy0, uint32_t sy1, uint32_t *oy0, uint32_t *oy1) {
+    *oy0 = *oy1 = 0;
+    if (!fw || !fh || !dw || !dh || (dw & 1u) || (dh & 1u)) return -1;
+    if (sy1 > fh) sy1 = fh;
+    if (sy0 >= sy1) return 0;
+    uint32_t a, b; /* output rows [a, b) before even alignment */
+    if (is_crop(fw, fh, dw, dh)) {
+        /* Output row y reads source row y, or fh - 1 - y when y-inverted. */
+        if (y_invert) {
+            a = fh - sy1;
+            b = fh - sy0;
+        } else {
+            a = sy0;
+            b = sy1;
+        }
+    } else {
+        /* Scaled row j reads source rows tap and tap + 1 (taps rise monotonically with j). */
+        uint32_t first = UINT32_MAX, last = 0;
+        for (uint32_t j = 0; j < dh; ++j) {
+            uint32_t t = scale_tap(fh, dh, j, NULL);
+            if (t >= sy1) break;
+            if (t + 1u >= sy0 || (fh == 1u && t >= sy0)) {
+                if (first == UINT32_MAX) first = j;
+                last = j;
+            }
+        }
+        if (first == UINT32_MAX) return 0;
+        if (y_invert) {
+            a = dh - 1u - last;
+            b = dh - first;
+        } else {
+            a = first;
+            b = last + 1u;
+        }
+    }
+    if (b > dh) b = dh;
+    if (a >= b) return 0;
+    *oy0 = a & ~1u;
+    *oy1 = (b + 1u) & ~1u;
+    return 0;
+}
+
+int tr_rgb32_frame_to_i420_rows(tr_yuv_scaler_t **sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t fw,
+                                uint32_t fh, size_t stride, uint32_t dw, uint32_t dh, bool bgr_order,
+                                bool y_invert, const tr_i420_t *dst, uint32_t sy0, uint32_t sy1) {
     if (!sc || !src || !dst || (dw & 1u) || (dh & 1u) || !dw || !dh) return -1;
-    if (fw >= dw && fh >= dh && fw - dw <= 1u && fh - dh <= 1u) {
+    uint32_t oy0 = 0, oy1 = 0;
+    if (tr_rgb32_frame_rows_to_i420_rows(fw, fh, dw, dh, y_invert, sy0, sy1, &oy0, &oy1) != 0) return -1;
+    if (oy0 >= oy1) return 0;
+    if (is_crop(fw, fh, dw, dh)) {
         /* The dropped row is the picture's bottom row: the first source row when y-inverted. */
         if (y_invert) src += stride * (fh - dh);
-        tr_rgb32_to_i420(impl, src, stride, dw, dh, bgr_order, y_invert, dst);
+        convert_rows(kernels_for(impl), src, stride, dw, dh, bgr_order, y_invert, dst, oy0, oy1);
         return 0;
     }
     if (!*sc) *sc = tr_yuv_scaler_create();
     if (!*sc) return -1;
-    return tr_rgb32_scale_to_i420(*sc, impl, src, fw, fh, stride, dw, dh, bgr_order, y_invert, dst);
+    return scale_to_i420_rows(*sc, impl, src, fw, fh, stride, dw, dh, bgr_order, y_invert, dst, oy0, oy1);
+}
+
+int tr_rgb32_frame_to_i420(tr_yuv_scaler_t **sc, tr_yuv_impl_t impl, const uint8_t *src, uint32_t fw,
+                           uint32_t fh, size_t stride, uint32_t dw, uint32_t dh, bool bgr_order,
+                           bool y_invert, const tr_i420_t *dst) {
+    return tr_rgb32_frame_to_i420_rows(sc, impl, src, fw, fh, stride, dw, dh, bgr_order, y_invert, dst, 0, fh);
 }

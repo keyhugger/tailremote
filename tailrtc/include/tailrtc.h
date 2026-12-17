@@ -27,6 +27,9 @@ typedef struct tailrtc_config_s {
     uint32_t min_bitrate_bps;
     uint16_t mtu;
     int tailscale_only; /* 0 = allow any peer (direct/loopback), 1 = Tailscale CGNAT/ULA only */
+    /* NULL/"" = media socket on all interfaces (dual-stack). Otherwise an IPv4 address: the
+     * media socket binds to it only. Read during tailrtc_create(). */
+    const char *bind_ipv4;
 } tailrtc_config_t;
 
 typedef struct tailrtc_video_frame_s {

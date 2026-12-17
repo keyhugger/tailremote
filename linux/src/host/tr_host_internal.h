@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <string.h>
 
 #define TR_MAX_SESSIONS              8
 #define TR_MAX_DISPLAYS              16
@@ -129,6 +130,12 @@ struct tr_host {
     bool reaper_stop;
     atomic_bool update_stop;
 };
+
+/* The single IPv4 the host is pinned to, or NULL when serving on all interfaces. */
+static inline const char *tr_host_pinned_ipv4(const tr_host_t *host) {
+    const char *b = host ? host->cfg.bind_addr : NULL;
+    return (b && b[0] && strcmp(b, "0.0.0.0") != 0) ? b : NULL;
+}
 
 /* tr_host.c */
 uint64_t tr_host_now_ms(void);

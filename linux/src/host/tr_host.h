@@ -17,6 +17,8 @@ typedef struct {
     const char *direct_token;   /* Optional pre-set Direct Network token (auto-generated if NULL) */
     bool no_serve;              /* Skip running `tailscale serve` automatically */
     bool allow_local_offer;     /* Allow /api/offer from 127.0.0.1 (for local testing) */
+    const char *bind_addr;      /* Direct mode: IPv4 to serve on (HTTP, ICE candidate, media
+                                 * socket). NULL/"" or "0.0.0.0" = all interfaces. */
 } tr_host_config_t;
 
 typedef struct tr_host tr_host_t;

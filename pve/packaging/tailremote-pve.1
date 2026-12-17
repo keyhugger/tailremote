@@ -48,7 +48,13 @@ Grab one frame from a VM into a PPM image (connectivity check).
 .SH OPTIONS
 .TP
 .BI \-\-port " N"
-HTTP/signaling port, on all interfaces (default 7444).
+HTTP/signaling port (default 7444), on the --listen address or all interfaces.
+.TP
+.BI \-\-listen " ADDR" | IFACE
+Serve only on this IPv4 address, or on the first IPv4 address of this interface (e.g.
+.BR vmbr0 ).
+This pins the HTTP listener, the WebRTC media socket, and the address advertised to browsers.
+Default: all interfaces. An interface is resolved at start-up.
 .TP
 .BI \-\-token " TOKEN"
 Access token required by viewers. Without it, a random token is generated on each start.

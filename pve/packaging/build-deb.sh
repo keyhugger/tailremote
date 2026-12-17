@@ -106,6 +106,7 @@ if [ "$1" = configure ]; then
         cat > "$DEFAULTS" <<EOT
 # Arguments for tailremote-pve.service (see: tailremote-pve --help).
 # The token grants console access to every VM on this node: keep it secret.
+# Add e.g. --listen vmbr0 to serve only on the management network (see: man tailremote-pve).
 TAILREMOTE_PVE_ARGS="--token $TOKEN"
 EOT
         chmod 600 "$DEFAULTS"

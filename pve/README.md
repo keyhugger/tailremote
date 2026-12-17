@@ -149,8 +149,21 @@ echo 'TAILREMOTE_PVE_ARGS="--token <long-random-token>"' > /etc/default/tailremo
 systemctl enable --now tailremote-pve
 ```
 
-Options: `--port` (default 7444), `--token`, `--web-dir`, `--no-proxmox`, `--run-dir`,
-`--conf-dir`, and repeatable `--vm` for plain QEMU/libvirt hosts or extra endpoints:
+**Choosing the network:** by default the agent serves on all interfaces. On a node with several
+bridges, pin it to the management network with `--listen`, using an interface or one of the node's
+IPv4 addresses:
+
+```bash
+tailremote-pve serve --listen vmbr0
+```
+
+This pins everything to that one address: the HTTP listener, the WebRTC media (UDP) socket, and
+the address advertised to browsers. An interface name is resolved when the service starts, so
+restart it if that interface's address changes. IPv6 is not supported for `--listen` yet.
+
+Options: `--port` (default 7444), `--listen`, `--token`, `--web-dir`, `--no-proxmox`,
+`--run-dir`, `--conf-dir`, and repeatable `--vm` for plain QEMU/libvirt hosts or extra
+endpoints:
 
 ```bash
 tailremote-pve serve --no-proxmox \
@@ -196,7 +209,8 @@ setting keep working over VNC.
 ## Security model
 
 - **LAN only.** Signaling is plain HTTP plus a bearer token, the same as TailRemote's
-  Direct Network mode. Keep the port on a management network or VPN. TLS, real users and
+  Direct Network mode. Keep the port on a management network or VPN; `--listen` keeps it off
+  the other networks. TLS, real users and
   remote access come with the broker (phase 2).
 - **Root on the hypervisor.** The token grants console access to every VM on the node,
   including keyboard input. Treat it like Proxmox root credentials.

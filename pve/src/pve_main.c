@@ -21,6 +21,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+
 #ifndef TAILREMOTE_VERSION
 #define TAILREMOTE_VERSION "0.0.0"
 #endif
@@ -65,6 +69,8 @@ static void print_help(void) {
         "Options:\n"
         "  --port <N>          HTTP/signaling port on 0.0.0.0 (default %d)\n"
         "  --token <TOKEN>     Fixed access token (default: random per start)\n"
+        "  --listen <ADDR|IF>  Serve only on this IPv4 address or interface (e.g. vmbr0):\n"
+        "                      HTTP, WebRTC media and the advertised address (default: all)\n"
         "  --web-dir <DIR>     Web viewer assets (default: auto-detect)\n"
         "  --no-proxmox        Do not auto-discover Proxmox VMs\n"
         "  --run-dir <DIR>     Proxmox runtime dir (default /var/run/qemu-server)\n"
@@ -82,6 +88,7 @@ static void print_help(void) {
 typedef struct {
     uint16_t port;
     const char *token;
+    const char *listen;
     const char *web_dir;
     tr_vm_options_t vm;
 } pve_opts_t;
@@ -99,6 +106,8 @@ static int parse_opts(int argc, char **argv, int start, pve_opts_t *o, const cha
                 return -1;
             }
             o->port = (uint16_t)p;
+        } else if (strcmp(a, "--listen") == 0 && has_val) {
+            o->listen = argv[++i];
         } else if (strcmp(a, "--token") == 0 && has_val) {
             o->token = argv[++i];
         } else if (strcmp(a, "--web-dir") == 0 && has_val) {
@@ -179,13 +188,60 @@ static int cmd_snapshot(const char *id, const char *out_path) {
     return rc;
 }
 
+/*
+ * --listen: an IPv4 address (must be local, or 0.0.0.0) or an interface name, resolved to the
+ * interface's first IPv4 address. Refuses anything that would silently serve somewhere else.
+ */
+static int resolve_listen(const char *spec, char *out, size_t cap) {
+    if (!spec || !spec[0]) {
+        out[0] = '\0';
+        return 0;
+    }
+    struct in_addr want;
+    bool is_ip = inet_pton(AF_INET, spec, &want) == 1;
+    if (!is_ip && strchr(spec, ':')) {
+        fprintf(stderr, "--listen %s: IPv6 is not supported yet; use an IPv4 address or interface\n", spec);
+        return -1;
+    }
+    if (is_ip && want.s_addr == htonl(INADDR_ANY)) {
+        out[0] = '\0'; /* all interfaces */
+        return 0;
+    }
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) {
+        perror("getifaddrs");
+        return -1;
+    }
+    bool found = false, iface_exists = false;
+    for (struct ifaddrs *i = ifs; i && !found; i = i->ifa_next) {
+        if (!is_ip && strcmp(i->ifa_name, spec) == 0) iface_exists = true;
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        const struct in_addr *a = &((const struct sockaddr_in *)i->ifa_addr)->sin_addr;
+        if (is_ip ? a->s_addr == want.s_addr : strcmp(i->ifa_name, spec) == 0) {
+            inet_ntop(AF_INET, a, out, (socklen_t)cap);
+            found = true;
+        }
+    }
+    freeifaddrs(ifs);
+    if (!found) {
+        if (is_ip) fprintf(stderr, "--listen %s: not an address of this host\n", spec);
+        else if (iface_exists) fprintf(stderr, "--listen %s: interface has no IPv4 address\n", spec);
+        else fprintf(stderr, "--listen %s: no such interface or IPv4 address\n", spec);
+        return -1;
+    }
+    return 0;
+}
+
 static int cmd_serve(const pve_opts_t *o) {
+    char listen_ip[INET_ADDRSTRLEN] = "";
+    if (resolve_listen(o->listen, listen_ip, sizeof(listen_ip)) != 0) return 2;
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = o->port;
     cfg.web_dir = o->web_dir;
     cfg.direct_mode = true; /* LAN listener with token auth; no Tailscale */
     cfg.direct_token = o->token;
+    cfg.bind_addr = listen_ip[0] ? listen_ip : NULL;
     cfg.no_serve = true;
 
     tr_encoder_probe_t probe;
@@ -197,7 +253,8 @@ static int cmd_serve(const pve_opts_t *o) {
         return 1;
     }
     if (tr_host_start(host) != 0) {
-        fprintf(stderr, "Failed to start HTTP server on port %u\n", (unsigned)cfg.port);
+        fprintf(stderr, "Failed to start HTTP server on %s:%u\n", listen_ip[0] ? listen_ip : "0.0.0.0",
+                (unsigned)cfg.port);
         tr_host_destroy(host);
         return 1;
     }
@@ -206,6 +263,11 @@ static int cmd_serve(const pve_opts_t *o) {
     int n = tr_vm_list(vms, 64);
     printf("tailremote-pve %s running\n", TAILREMOTE_VERSION);
     printf("  Viewer URL: %s\n", tr_host_url(host));
+    printf("  Listening:  %s, port %u (HTTP + WebRTC media)\n", listen_ip[0] ? listen_ip : "all interfaces",
+           (unsigned)cfg.port);
+    if (o->listen && listen_ip[0] && strcmp(o->listen, listen_ip) != 0) {
+        printf("              (%s resolved to %s at start; restart if its address changes)\n", o->listen, listen_ip);
+    }
     printf("  Token:      %s\n", tr_host_direct_token(host));
     printf("  Encoder:    %s (H.264 %s, HEVC %s)\n", probe.backend, probe.h264 ? "yes" : "no",
            probe.hevc ? "yes" : "no");

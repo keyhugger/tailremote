@@ -312,6 +312,11 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         snprintf(ip_storage[ip_count], 64, "%s", ts_ipv4);
         host_ips[ip_count] = ip_storage[ip_count];
         ip_count++;
+    } else if (tr_host_pinned_ipv4(host)) {
+        /* Pinned to one network: offer only that address as an ICE candidate. */
+        snprintf(ip_storage[0], 64, "%s", tr_host_pinned_ipv4(host));
+        host_ips[0] = ip_storage[0];
+        ip_count = 1;
     } else {
         size_t n = tr_tailscale_local_ipv4s(ip_storage, 7);
         for (size_t i = 0; i < n; ++i) {

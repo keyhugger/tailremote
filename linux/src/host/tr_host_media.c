@@ -323,6 +323,7 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
     rcfg.min_bitrate_bps = 300000u;
     rcfg.mtu = 1200;
     rcfg.tailscale_only = (!s->direct && !s->host->cfg.allow_local_offer) ? 1 : 0;
+    rcfg.bind_ipv4 = tr_host_pinned_ipv4(s->host); /* media socket only on the pinned network */
 
     return tailrtc_create(&rcfg);
 }

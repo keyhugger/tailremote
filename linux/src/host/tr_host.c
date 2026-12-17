@@ -576,7 +576,13 @@ int tr_host_start(tr_host_t *host) {
     uint16_t bound_port = tailhttp_port(host->http);
     if (host->cfg.direct_mode) {
         char ips[4][64];
-        size_t n = tr_tailscale_local_ipv4s(ips, 4);
+        size_t n = 0;
+        if (tr_host_pinned_ipv4(host)) {
+            snprintf(ips[0], sizeof(ips[0]), "%s", tr_host_pinned_ipv4(host));
+            n = 1;
+        } else {
+            n = tr_tailscale_local_ipv4s(ips, 4);
+        }
         tr_host_format_direct_share_url(n > 0 ? ips[0] : "127.0.0.1", bound_port,
                                         host->direct_token, host->url, sizeof(host->url));
     } else if (host->ts.running && host->ts.url[0] && !host->cfg.no_serve) {

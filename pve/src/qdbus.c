@@ -28,6 +28,16 @@
 #define QD_IFACE_MOUSE "org.qemu.Display1.Mouse"
 #define QD_IFACE_LISTENER "org.qemu.Display1.Listener"
 #define QD_IFACE_MAP "org.qemu.Display1.Listener.Unix.Map"
+#define QD_AUDIO_PATH "/org/qemu/Display1/Audio"
+#define QD_AUDIO_LISTENER_PATH "/org/qemu/Display1/AudioOutListener"
+#define QD_IFACE_AUDIO "org.qemu.Display1.Audio"
+#define QD_IFACE_AUDIO_OUT "org.qemu.Display1.AudioOutListener"
+#define QD_CLIPBOARD_PATH "/org/qemu/Display1/Clipboard"
+#define QD_IFACE_CLIPBOARD "org.qemu.Display1.Clipboard"
+#define QD_MIME_TEXT "text/plain;charset=utf-8"
+#define QD_CLIPBOARD_MAX (1u << 20) /* 1 MiB of text either way */
+#define QD_AUDIO_RATE 48000u
+#define QD_MAX_VOICES 4
 
 /* QEMU InputButton values used by org.qemu.Display1.Mouse. */
 enum { QB_LEFT = 0, QB_MIDDLE = 1, QB_RIGHT = 2, QB_WHEEL_UP = 3, QB_WHEEL_DOWN = 4, QB_SIDE = 5,
@@ -116,6 +126,50 @@ struct tr_qdbus {
     uint16_t px, py;
     bool have_pos;
     atomic_bool absolute;
+
+    /* audio + clipboard state, guarded by ext_mu */
+    pthread_mutex_t ext_mu;
+    GDBusConnection *aconn; /* QEMU -> our AudioOutListener */
+    guint areg_id;
+    bool aconn_done;
+    bool areg_done;
+    bool areg_ok;
+    bool has_audio;
+    tr_qdbus_audio_cb audio_cb;
+    void *audio_ud;
+    struct {
+        bool used;
+        uint64_t id;
+        uint8_t bits;
+        bool is_signed, is_float, be;
+        uint32_t freq;
+        uint8_t nch;
+        uint32_t bpf;
+        bool enabled;
+        bool mute;
+        float vol[2];
+        double pos;     /* resampler position relative to the next input chunk */
+        float prev[2];  /* last input frame of the previous chunk */
+    } voices[QD_MAX_VOICES];
+    bool have_active_voice;
+    uint64_t active_voice;
+    float *cv_buf;
+    size_t cv_cap;
+    float *rs_buf;
+    size_t rs_cap;
+
+    guint creg_id;
+    bool creg_done;
+    bool creg_ok;
+    bool has_clipboard;
+    uint32_t cb_serial;
+    bool guest_owns;
+    bool we_own;
+    char *guest_text;
+    char *our_text;
+    size_t our_len;
+    tr_qdbus_clipboard_cb clip_cb;
+    void *clip_ud;
 };
 
 /* ---------- pixel formats ---------- */
@@ -406,6 +460,357 @@ static const GDBusInterfaceVTable k_listener_vtable = {
     .get_property = listener_get_property,
 };
 
+/* ---------- audio: org.qemu.Display1.AudioOutListener (D-Bus thread) ---------- */
+
+static const char k_audio_xml[] =
+    "<node>"
+    " <interface name='" QD_IFACE_AUDIO_OUT "'>"
+    "  <method name='Init'><arg type='t' direction='in'/><arg type='y' direction='in'/>"
+    "   <arg type='b' direction='in'/><arg type='b' direction='in'/><arg type='u' direction='in'/>"
+    "   <arg type='y' direction='in'/><arg type='u' direction='in'/><arg type='u' direction='in'/>"
+    "   <arg type='b' direction='in'/></method>"
+    "  <method name='Fini'><arg type='t' direction='in'/></method>"
+    "  <method name='SetEnabled'><arg type='t' direction='in'/><arg type='b' direction='in'/></method>"
+    "  <method name='SetVolume'><arg type='t' direction='in'/><arg type='b' direction='in'/>"
+    "   <arg type='ay' direction='in'/></method>"
+    "  <method name='Write'><arg type='t' direction='in'/><arg type='ay' direction='in'/></method>"
+    "  <property name='Interfaces' type='as' access='read'/>"
+    " </interface>"
+    "</node>";
+
+static int voice_slot_locked(tr_qdbus_t *q, uint64_t id) {
+    for (int i = 0; i < QD_MAX_VOICES; ++i) {
+        if (q->voices[i].used && q->voices[i].id == id) return i;
+    }
+    return -1;
+}
+
+static float read_sample(const uint8_t *p, uint8_t bits, bool is_signed, bool is_float, bool be) {
+    if (is_float) {
+        uint32_t u;
+        memcpy(&u, p, 4);
+        if (be) u = __builtin_bswap32(u);
+        float f;
+        memcpy(&f, &u, 4);
+        return f;
+    }
+    switch (bits) {
+    case 8:
+        return is_signed ? (float)(int8_t)p[0] / 128.0f : ((float)p[0] - 128.0f) / 128.0f;
+    case 16: {
+        uint16_t u = be ? (uint16_t)((p[0] << 8) | p[1]) : (uint16_t)(p[0] | (p[1] << 8));
+        return is_signed ? (float)(int16_t)u / 32768.0f : ((float)u - 32768.0f) / 32768.0f;
+    }
+    case 32: {
+        uint32_t u = be ? ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]
+                        : (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        return is_signed ? (float)((double)(int32_t)u / 2147483648.0)
+                         : (float)(((double)u - 2147483648.0) / 2147483648.0);
+    }
+    default:
+        return 0.0f;
+    }
+}
+
+static bool grow(float **buf, size_t *cap, size_t need) {
+    if (*cap >= need) return true;
+    float *n = (float *)realloc(*buf, need * sizeof(float));
+    if (!n) return false;
+    *buf = n;
+    *cap = need;
+    return true;
+}
+
+/* Guest PCM (any QEMU format) -> interleaved stereo float at 48 kHz, volume applied. */
+static void on_audio_write(tr_qdbus_t *q, uint64_t id, const uint8_t *data, size_t len) {
+    pthread_mutex_lock(&q->ext_mu);
+    int i = voice_slot_locked(q, id);
+    if (i < 0 || !q->audio_cb) {
+        pthread_mutex_unlock(&q->ext_mu);
+        return;
+    }
+    /* One playback stream at a time (a VM normally has one sound card output). */
+    if (!q->have_active_voice || voice_slot_locked(q, q->active_voice) < 0) {
+        q->active_voice = id;
+        q->have_active_voice = true;
+    }
+    if (q->active_voice != id) {
+        pthread_mutex_unlock(&q->ext_mu);
+        return;
+    }
+    typeof(q->voices[0]) *v = &q->voices[i];
+    size_t n = len / v->bpf;
+    if (n == 0 || !grow(&q->cv_buf, &q->cv_cap, n * 2)) {
+        pthread_mutex_unlock(&q->ext_mu);
+        return;
+    }
+    const uint32_t bytes = v->bits / 8u;
+    const float g0 = v->mute ? 0.0f : v->vol[0], g1 = v->mute ? 0.0f : v->vol[1];
+    for (size_t f = 0; f < n; ++f) {
+        const uint8_t *fr = data + f * v->bpf;
+        float l = read_sample(fr, v->bits, v->is_signed, v->is_float, v->be);
+        float rr = v->nch > 1 ? read_sample(fr + bytes, v->bits, v->is_signed, v->is_float, v->be) : l;
+        q->cv_buf[f * 2] = l * g0;
+        q->cv_buf[f * 2 + 1] = rr * g1;
+    }
+    const float *out = q->cv_buf;
+    size_t out_frames = n;
+    if (v->freq != QD_AUDIO_RATE) {
+        /* Linear interpolation; position carries across chunks so there are no seams. */
+        const double step = (double)v->freq / (double)QD_AUDIO_RATE;
+        size_t max_out = (size_t)((double)n / step) + 2;
+        if (!grow(&q->rs_buf, &q->rs_cap, max_out * 2)) {
+            pthread_mutex_unlock(&q->ext_mu);
+            return;
+        }
+        size_t o = 0;
+        double pos = v->pos;
+        while (pos < (double)(n - 1) && o < max_out) {
+            long idx = (long)(pos < 0 ? -1 : pos);
+            double frac = pos - (double)idx;
+            for (int c = 0; c < 2; ++c) {
+                float s0 = idx < 0 ? v->prev[c] : q->cv_buf[(size_t)idx * 2 + (size_t)c];
+                float s1 = q->cv_buf[(size_t)(idx + 1) * 2 + (size_t)c];
+                q->rs_buf[o * 2 + (size_t)c] = s0 + (float)((s1 - s0) * frac);
+            }
+            ++o;
+            pos += step;
+        }
+        v->pos = pos - (double)n;
+        v->prev[0] = q->cv_buf[(n - 1) * 2];
+        v->prev[1] = q->cv_buf[(n - 1) * 2 + 1];
+        out = q->rs_buf;
+        out_frames = o;
+    }
+    tr_qdbus_audio_cb cb = q->audio_cb;
+    void *ud = q->audio_ud;
+    /* Sink runs under ext_mu: it is the VM registry's fan-out, which outlives this source. */
+    if (out_frames) cb(out, out_frames, ud);
+    pthread_mutex_unlock(&q->ext_mu);
+}
+
+static void audio_method(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
+                         const gchar *method, GVariant *p, GDBusMethodInvocation *inv, gpointer ud) {
+    (void)c; (void)sender; (void)path; (void)iface;
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    if (strcmp(method, "Init") == 0) {
+        guint64 id;
+        guchar bits, nch;
+        gboolean is_signed, is_float, be;
+        guint32 freq, bpf, bps;
+        g_variant_get(p, "(tybbuyuub)", &id, &bits, &is_signed, &is_float, &freq, &nch, &bpf, &bps, &be);
+        (void)bps;
+        bool ok = (bits == 8 || bits == 16 || bits == 32) && (!is_float || bits == 32) && nch >= 1 && nch <= 8 &&
+                  bpf == (guint32)nch * bits / 8u && freq >= 8000 && freq <= 192000;
+        if (!ok) {
+            g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.InvalidArgs",
+                                                       "unsupported audio format");
+            return;
+        }
+        pthread_mutex_lock(&q->ext_mu);
+        int i = voice_slot_locked(q, id);
+        for (int k = 0; i < 0 && k < QD_MAX_VOICES; ++k) {
+            if (!q->voices[k].used) i = k;
+        }
+        if (i >= 0) {
+            memset(&q->voices[i], 0, sizeof(q->voices[i]));
+            q->voices[i].used = true;
+            q->voices[i].id = id;
+            q->voices[i].bits = bits;
+            q->voices[i].is_signed = is_signed;
+            q->voices[i].is_float = is_float;
+            q->voices[i].be = be;
+            q->voices[i].freq = freq;
+            q->voices[i].nch = nch;
+            q->voices[i].bpf = bpf;
+            q->voices[i].enabled = true;
+            q->voices[i].vol[0] = q->voices[i].vol[1] = 1.0f;
+        }
+        pthread_mutex_unlock(&q->ext_mu);
+    } else if (strcmp(method, "Fini") == 0) {
+        guint64 id;
+        g_variant_get(p, "(t)", &id);
+        pthread_mutex_lock(&q->ext_mu);
+        int i = voice_slot_locked(q, id);
+        if (i >= 0) q->voices[i].used = false;
+        pthread_mutex_unlock(&q->ext_mu);
+    } else if (strcmp(method, "SetEnabled") == 0) {
+        guint64 id;
+        gboolean en;
+        g_variant_get(p, "(tb)", &id, &en);
+        pthread_mutex_lock(&q->ext_mu);
+        int i = voice_slot_locked(q, id);
+        if (i >= 0) q->voices[i].enabled = en;
+        pthread_mutex_unlock(&q->ext_mu);
+    } else if (strcmp(method, "SetVolume") == 0) {
+        guint64 id;
+        gboolean mute;
+        GVariant *vol = NULL;
+        g_variant_get(p, "(tb@ay)", &id, &mute, &vol);
+        gsize nv = 0;
+        const guchar *vv = g_variant_get_fixed_array(vol, &nv, 1);
+        pthread_mutex_lock(&q->ext_mu);
+        int i = voice_slot_locked(q, id);
+        if (i >= 0) {
+            q->voices[i].mute = mute;
+            for (int c = 0; c < 2; ++c) q->voices[i].vol[c] = nv ? (float)vv[nv > (gsize)c ? c : 0] / 255.0f : 1.0f;
+        }
+        pthread_mutex_unlock(&q->ext_mu);
+        g_variant_unref(vol);
+    } else if (strcmp(method, "Write") == 0) {
+        guint64 id;
+        GVariant *data = NULL;
+        g_variant_get(p, "(t@ay)", &id, &data);
+        gsize len = 0;
+        const guchar *bytes = g_variant_get_fixed_array(data, &len, 1);
+        on_audio_write(q, id, bytes, len);
+        g_variant_unref(data);
+    } else {
+        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.UnknownMethod", method);
+        return;
+    }
+    g_dbus_method_invocation_return_value(inv, NULL);
+}
+
+static GVariant *empty_interfaces_property(GDBusConnection *c, const gchar *sender, const gchar *path,
+                                           const gchar *iface, const gchar *prop, GError **error, gpointer ud) {
+    (void)c; (void)sender; (void)path; (void)iface; (void)ud;
+    if (strcmp(prop, "Interfaces") == 0) return g_variant_new_strv(NULL, 0);
+    g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY, "unknown property %s", prop);
+    return NULL;
+}
+
+static const GDBusInterfaceVTable k_audio_vtable = {
+    .method_call = audio_method,
+    .get_property = empty_interfaces_property,
+};
+
+/* ---------- clipboard: org.qemu.Display1.Clipboard peer (D-Bus thread) ---------- */
+
+static const char k_clipboard_xml[] =
+    "<node>"
+    " <interface name='" QD_IFACE_CLIPBOARD "'>"
+    "  <method name='Register'/>"
+    "  <method name='Unregister'/>"
+    "  <method name='Grab'><arg type='u' direction='in'/><arg type='u' direction='in'/>"
+    "   <arg type='as' direction='in'/></method>"
+    "  <method name='Release'><arg type='u' direction='in'/></method>"
+    "  <method name='Request'><arg type='u' direction='in'/><arg type='as' direction='in'/>"
+    "   <arg type='s' direction='out'/><arg type='ay' direction='out'/></method>"
+    "  <property name='Interfaces' type='as' access='read'/>"
+    " </interface>"
+    "</node>";
+
+static bool is_text_mime(const char *m) {
+    return strcmp(m, QD_MIME_TEXT) == 0 || strcmp(m, "text/plain") == 0;
+}
+
+static void on_guest_text(GObject *src, GAsyncResult *res, gpointer ud) {
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    GError *e = NULL;
+    GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+    if (!r) {
+        g_clear_error(&e);
+        return;
+    }
+    const gchar *mime = NULL;
+    GVariant *data = NULL;
+    g_variant_get(r, "(&s@ay)", &mime, &data);
+    gsize len = 0;
+    const guchar *bytes = g_variant_get_fixed_array(data, &len, 1);
+    while (len > 0 && bytes[len - 1] == 0) --len; /* vdagent text may carry a trailing NUL */
+    char *text = NULL;
+    if (is_text_mime(mime) && len <= QD_CLIPBOARD_MAX) {
+        text = (char *)malloc(len + 1);
+        if (text) {
+            memcpy(text, bytes, len);
+            text[len] = '\0';
+        }
+    }
+    g_variant_unref(data);
+    g_variant_unref(r);
+    if (!text) return;
+    pthread_mutex_lock(&q->ext_mu);
+    bool still_guest = q->guest_owns;
+    if (still_guest) {
+        free(q->guest_text);
+        q->guest_text = text;
+        text = NULL;
+    }
+    tr_qdbus_clipboard_cb cb = q->clip_cb;
+    void *cud = q->clip_ud;
+    pthread_mutex_unlock(&q->ext_mu);
+    free(text);
+    if (still_guest && cb) cb(cud);
+}
+
+static void clipboard_method(GDBusConnection *c, const gchar *sender, const gchar *path, const gchar *iface,
+                             const gchar *method, GVariant *p, GDBusMethodInvocation *inv, gpointer ud) {
+    (void)sender; (void)path; (void)iface;
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    if (strcmp(method, "Grab") == 0) {
+        guint32 sel, serial;
+        const gchar **mimes = NULL;
+        g_variant_get(p, "(uu^a&s)", &sel, &serial, &mimes);
+        bool has_text = false;
+        for (int i = 0; mimes && mimes[i]; ++i) has_text = has_text || is_text_mime(mimes[i]);
+        g_free(mimes);
+        bool fetch = false;
+        pthread_mutex_lock(&q->ext_mu);
+        /* Highest serial owns the clipboard; stale grabs are discarded (QEMU protocol). */
+        if (sel == 0 && serial >= q->cb_serial) {
+            q->cb_serial = serial;
+            q->guest_owns = true;
+            q->we_own = false;
+            fetch = has_text;
+        }
+        pthread_mutex_unlock(&q->ext_mu);
+        if (fetch) {
+            const gchar *want[] = { QD_MIME_TEXT, "text/plain", NULL };
+            g_dbus_connection_call(c, NULL, QD_CLIPBOARD_PATH, QD_IFACE_CLIPBOARD, "Request",
+                                   g_variant_new("(u^as)", 0u, want), G_VARIANT_TYPE("(say)"),
+                                   G_DBUS_CALL_FLAGS_NONE, 5000, NULL, on_guest_text, q);
+        }
+        g_dbus_method_invocation_return_value(inv, NULL);
+    } else if (strcmp(method, "Release") == 0) {
+        guint32 sel;
+        g_variant_get(p, "(u)", &sel);
+        pthread_mutex_lock(&q->ext_mu);
+        if (sel == 0) q->guest_owns = false;
+        pthread_mutex_unlock(&q->ext_mu);
+        g_dbus_method_invocation_return_value(inv, NULL);
+    } else if (strcmp(method, "Request") == 0) {
+        guint32 sel;
+        const gchar **mimes = NULL;
+        g_variant_get(p, "(u^a&s)", &sel, &mimes);
+        bool wants_text = false;
+        for (int i = 0; mimes && mimes[i]; ++i) wants_text = wants_text || is_text_mime(mimes[i]);
+        g_free(mimes);
+        pthread_mutex_lock(&q->ext_mu);
+        if (sel == 0 && q->we_own && q->our_text && wants_text) {
+            GVariant *data = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, q->our_text, q->our_len, 1);
+            pthread_mutex_unlock(&q->ext_mu);
+            g_dbus_method_invocation_return_value(inv, g_variant_new("(s@ay)", QD_MIME_TEXT, data));
+        } else {
+            pthread_mutex_unlock(&q->ext_mu);
+            g_dbus_method_invocation_return_dbus_error(inv, "org.qemu.Display1.Error.Failed", "no clipboard data");
+        }
+    } else if (strcmp(method, "Register") == 0 || strcmp(method, "Unregister") == 0) {
+        pthread_mutex_lock(&q->ext_mu);
+        q->guest_owns = false;
+        q->cb_serial = 0;
+        pthread_mutex_unlock(&q->ext_mu);
+        g_dbus_method_invocation_return_value(inv, NULL);
+    } else {
+        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.UnknownMethod", method);
+    }
+}
+
+static const GDBusInterfaceVTable k_clipboard_vtable = {
+    .method_call = clipboard_method,
+    .get_property = empty_interfaces_property,
+};
+
 /* ---------- connection lifecycle (D-Bus thread) ---------- */
 
 static void on_closed(GDBusConnection *c, gboolean remote, GError *e, gpointer ud) {
@@ -479,6 +884,128 @@ static GVariant *get_prop(tr_qdbus_t *q, const char *path, const char *iface, co
     g_variant_get(r, "(v)", &v);
     g_variant_unref(r);
     return v;
+}
+
+/* TR_QDBUS_DEBUG=1 explains why optional features (audio, clipboard) are off. */
+static void dbg(const char *what, const GError *e) {
+    static int on = -1;
+    if (on < 0) on = getenv("TR_QDBUS_DEBUG") != NULL;
+    if (on) fprintf(stderr, "[qdbus] %s: %s\n", what, e ? e->message : "failed");
+}
+
+static void on_clipboard_registered(GObject *src, GAsyncResult *res, gpointer ud) {
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    GError *e = NULL;
+    GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+    if (r) {
+        g_variant_unref(r);
+        pthread_mutex_lock(&q->ext_mu);
+        q->has_clipboard = true;
+        pthread_mutex_unlock(&q->ext_mu);
+    } else {
+        dbg("clipboard Register", e);
+        g_clear_error(&e);
+    }
+    q->creg_ok = r != NULL;
+    q->creg_done = true;
+}
+
+/* Optional: QEMU exports a Clipboard object; it only carries data with a guest agent
+ * (qemu-vdagent chardev, e.g. Proxmox `vga: ...,clipboard=vnc`, plus spice-vdagent in the guest). */
+static void setup_clipboard(tr_qdbus_t *q) {
+    GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(k_clipboard_xml, NULL);
+    if (!node) return;
+    q->creg_id = g_dbus_connection_register_object(q->conn, QD_CLIPBOARD_PATH, node->interfaces[0],
+                                                   &k_clipboard_vtable, q, NULL, NULL);
+    g_dbus_node_info_unref(node);
+    if (!q->creg_id) return;
+    /* Asynchronous on purpose: QEMU calls back into our Clipboard object (to build its proxy)
+     * before it answers Register, so a blocking call here would deadlock until the timeout. */
+    q->creg_done = false;
+    g_dbus_connection_call(q->conn, NULL, QD_CLIPBOARD_PATH, QD_IFACE_CLIPBOARD, "Register", NULL, NULL,
+                           G_DBUS_CALL_FLAGS_NONE, q->timeout_ms, q->cancel, on_clipboard_registered, q);
+    while (!q->creg_done) g_main_context_iteration(q->ctx, TRUE);
+    if (!q->creg_ok) {
+        g_dbus_connection_unregister_object(q->conn, q->creg_id);
+        q->creg_id = 0;
+    }
+}
+
+static void on_aconn_ready(GObject *src, GAsyncResult *res, gpointer ud) {
+    (void)src;
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    GError *e = NULL;
+    q->aconn = g_dbus_connection_new_finish(res, &e);
+    if (!q->aconn) dbg("audio listener connection", e);
+    g_clear_error(&e);
+    if (q->aconn) {
+        GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(k_audio_xml, NULL);
+        if (node) {
+            q->areg_id = g_dbus_connection_register_object(q->aconn, QD_AUDIO_LISTENER_PATH, node->interfaces[0],
+                                                           &k_audio_vtable, q, NULL, NULL);
+            g_dbus_node_info_unref(node);
+        }
+        g_dbus_connection_start_message_processing(q->aconn);
+    }
+    q->aconn_done = true;
+}
+
+static void on_audio_register_done(GObject *src, GAsyncResult *res, gpointer ud) {
+    tr_qdbus_t *q = (tr_qdbus_t *)ud;
+    GError *e = NULL;
+    GVariant *r = g_dbus_connection_call_with_unix_fd_list_finish(G_DBUS_CONNECTION(src), NULL, res, &e);
+    if (!r) dbg("audio RegisterOutListener", e);
+    g_clear_error(&e);
+    q->areg_ok = r != NULL;
+    if (r) g_variant_unref(r);
+    q->areg_done = true;
+}
+
+/* Optional: present when the VM has `-audiodev dbus,...` wired to `-display dbus,...,audiodev=`.
+ * Same peer-to-peer pattern as the display listener: QEMU is the D-Bus server on the socket. */
+static void setup_audio(tr_qdbus_t *q) {
+    GError *pe = NULL;
+    GVariant *probe = g_dbus_connection_call_sync(q->conn, NULL, QD_AUDIO_PATH, "org.freedesktop.DBus.Properties",
+                                                  "Get", g_variant_new("(ss)", QD_IFACE_AUDIO, "Interfaces"),
+                                                  NULL, G_DBUS_CALL_FLAGS_NONE, q->timeout_ms, q->cancel, &pe);
+    if (!probe) { /* no Audio object: the VM has no D-Bus audio backend */
+        dbg("audio probe", pe);
+        g_clear_error(&pe);
+        return;
+    }
+    g_variant_unref(probe);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return;
+    GSocket *s = g_socket_new_from_fd(sv[0], NULL);
+    if (!s) {
+        close(sv[0]);
+        close(sv[1]);
+        return;
+    }
+    GSocketConnection *sc = g_socket_connection_factory_create_connection(s);
+    g_dbus_connection_new(G_IO_STREAM(sc), NULL,
+                          G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING,
+                          NULL, q->cancel, on_aconn_ready, q);
+    g_object_unref(sc);
+    g_object_unref(s);
+    GUnixFDList *fdl = g_unix_fd_list_new();
+    int idx = g_unix_fd_list_append(fdl, sv[1], NULL);
+    close(sv[1]);
+    g_dbus_connection_call_with_unix_fd_list(q->conn, NULL, QD_AUDIO_PATH, QD_IFACE_AUDIO, "RegisterOutListener",
+                                             g_variant_new("(h)", idx), NULL, G_DBUS_CALL_FLAGS_NONE, q->timeout_ms,
+                                             fdl, q->cancel, on_audio_register_done, q);
+    g_object_unref(fdl);
+    while (!(q->aconn_done && q->areg_done)) g_main_context_iteration(q->ctx, TRUE);
+    if (q->aconn && q->areg_id && q->areg_ok) {
+        pthread_mutex_lock(&q->ext_mu);
+        q->has_audio = true;
+        pthread_mutex_unlock(&q->ext_mu);
+    } else if (q->aconn) {
+        if (q->areg_id) g_dbus_connection_unregister_object(q->aconn, q->areg_id);
+        q->areg_id = 0;
+        g_dbus_connection_close_sync(q->aconn, NULL, NULL);
+        g_clear_object(&q->aconn);
+    }
 }
 
 static int setup(tr_qdbus_t *q) {
@@ -589,10 +1116,21 @@ static int setup(tr_qdbus_t *q) {
         if (!q->setup_err[0]) snprintf(q->setup_err, sizeof(q->setup_err), "listener registration failed");
         return -1;
     }
+    setup_clipboard(q);
+    setup_audio(q);
     return 0;
 }
 
 static void teardown(tr_qdbus_t *q) {
+    if (q->aconn) {
+        if (q->areg_id) g_dbus_connection_unregister_object(q->aconn, q->areg_id);
+        g_dbus_connection_close_sync(q->aconn, NULL, NULL);
+        g_clear_object(&q->aconn);
+    }
+    if (q->conn && q->creg_id) {
+        g_dbus_connection_unregister_object(q->conn, q->creg_id);
+        q->creg_id = 0;
+    }
     if (q->lconn) {
         for (int i = 0; i < 2; ++i) {
             if (q->reg_ids[i]) g_dbus_connection_unregister_object(q->lconn, q->reg_ids[i]);
@@ -660,6 +1198,7 @@ tr_qdbus_t *tr_qdbus_connect(int fd, int timeout_ms, tr_qdbus_update_cb on_updat
     pthread_cond_init(&q->setup_cv, NULL);
     pthread_mutex_init(&q->fb_mu, NULL);
     pthread_mutex_init(&q->in_mu, NULL);
+    pthread_mutex_init(&q->ext_mu, NULL);
     atomic_init(&q->seq, 0);
     atomic_init(&q->alive, false);
     atomic_init(&q->absolute, true);
@@ -720,6 +1259,11 @@ void tr_qdbus_destroy(tr_qdbus_t *q) {
     pthread_cond_destroy(&q->setup_cv);
     pthread_mutex_destroy(&q->fb_mu);
     pthread_mutex_destroy(&q->in_mu);
+    pthread_mutex_destroy(&q->ext_mu);
+    free(q->cv_buf);
+    free(q->rs_buf);
+    free(q->guest_text);
+    free(q->our_text);
     free(q);
 }
 
@@ -810,10 +1354,14 @@ uint64_t tr_qdbus_copy_frame(tr_qdbus_t *q, uint8_t **dst, size_t *dst_cap, uint
 
 /* ---------- input (any thread; fire-and-forget, ordered on the connection) ---------- */
 
-static void call_noreply(tr_qdbus_t *q, const char *iface, const char *method, GVariant *args) {
+static void call_noreply_at(tr_qdbus_t *q, const char *path, const char *iface, const char *method, GVariant *args) {
     /* With a NULL callback GDBus sends NO_REPLY_EXPECTED and needs no main context here. */
-    g_dbus_connection_call(q->conn, NULL, q->console_path, iface, method, args, NULL,
+    g_dbus_connection_call(q->conn, NULL, path, iface, method, args, NULL,
                            G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+}
+
+static void call_noreply(tr_qdbus_t *q, const char *iface, const char *method, GVariant *args) {
+    call_noreply_at(q, q->console_path, iface, method, args);
 }
 
 int tr_qdbus_pointer(tr_qdbus_t *q, uint16_t x, uint16_t y, uint8_t mask) {
@@ -863,5 +1411,72 @@ int tr_qdbus_request_size(tr_qdbus_t *q, uint32_t width, uint32_t height) {
     guint16 wmm = (guint16)((width * 254u + 480u) / 960u);
     guint16 hmm = (guint16)((height * 254u + 480u) / 960u);
     call_noreply(q, QD_IFACE_CONSOLE, "SetUIInfo", g_variant_new("(qqiiuu)", wmm, hmm, 0, 0, width, height));
+    return 0;
+}
+
+/* ---------- audio / clipboard API (any thread) ---------- */
+
+void tr_qdbus_set_audio_sink(tr_qdbus_t *q, tr_qdbus_audio_cb cb, void *userdata) {
+    if (!q) return;
+    pthread_mutex_lock(&q->ext_mu);
+    q->audio_cb = cb;
+    q->audio_ud = userdata;
+    pthread_mutex_unlock(&q->ext_mu);
+}
+
+bool tr_qdbus_has_audio(tr_qdbus_t *q) {
+    if (!q) return false;
+    pthread_mutex_lock(&q->ext_mu);
+    bool v = q->has_audio;
+    pthread_mutex_unlock(&q->ext_mu);
+    return v;
+}
+
+void tr_qdbus_set_clipboard_cb(tr_qdbus_t *q, tr_qdbus_clipboard_cb cb, void *userdata) {
+    if (!q) return;
+    pthread_mutex_lock(&q->ext_mu);
+    q->clip_cb = cb;
+    q->clip_ud = userdata;
+    pthread_mutex_unlock(&q->ext_mu);
+}
+
+bool tr_qdbus_has_clipboard(tr_qdbus_t *q) {
+    if (!q) return false;
+    pthread_mutex_lock(&q->ext_mu);
+    bool v = q->has_clipboard;
+    pthread_mutex_unlock(&q->ext_mu);
+    return v;
+}
+
+char *tr_qdbus_clipboard_get_text(tr_qdbus_t *q) {
+    if (!q) return NULL;
+    pthread_mutex_lock(&q->ext_mu);
+    const char *t = q->guest_owns ? q->guest_text : (q->we_own ? q->our_text : NULL);
+    char *copy = t ? strdup(t) : NULL;
+    pthread_mutex_unlock(&q->ext_mu);
+    return copy;
+}
+
+int tr_qdbus_clipboard_set_text(tr_qdbus_t *q, const char *text, size_t len) {
+    if (!q || !text || len > QD_CLIPBOARD_MAX || !atomic_load(&q->alive)) return -1;
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return -1;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    pthread_mutex_lock(&q->ext_mu);
+    if (!q->has_clipboard) {
+        pthread_mutex_unlock(&q->ext_mu);
+        free(copy);
+        return -1;
+    }
+    free(q->our_text);
+    q->our_text = copy;
+    q->our_len = len;
+    q->we_own = true;
+    q->guest_owns = false;
+    guint32 serial = ++q->cb_serial;
+    pthread_mutex_unlock(&q->ext_mu);
+    const gchar *mimes[] = { QD_MIME_TEXT, NULL };
+    call_noreply_at(q, QD_CLIPBOARD_PATH, QD_IFACE_CLIPBOARD, "Grab", g_variant_new("(uu^as)", 0u, serial, mimes));
     return 0;
 }

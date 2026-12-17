@@ -277,6 +277,25 @@ Phase 1 comes before the broker on purpose: it removes the biggest technical ris
 - Open: QEMU ≥ 9 shared-memory scanouts are covered only by a fake-QEMU test; audio,
   clipboard and DMA-BUF (tier 2) are not done yet.
 
+### Clipboard and audio outcome
+
+- Both ride on the tier 1 connection: QEMU's `Clipboard` peer interface (backed by the guest's
+  SPICE vdagent through Proxmox's `clipboard=vnc` channel) and `Audio.RegisterOutListener`
+  (needs `-audiodev dbus`, which Proxmox's `audio0` can't select, so it goes in `args`).
+- QEMU calls back into the client's Clipboard object while handling `Register`, so the agent
+  registers asynchronously; a blocking call deadlocks until timeout. The fake-QEMU test models
+  this.
+- Guest PCM in any QEMU format/rate is converted to 48 kHz stereo and Opus-encoded per viewer
+  session, reusing the desktop host's audio track. The host's audio seam now follows the
+  session's display, so switching VMs switches audio.
+- Clipboard text is exchanged with the viewer's existing protocol: `/api/clipboard` for
+  viewer → VM (now tagged with the session id) and the `clipboard-text` DataChannel message for
+  VM → viewer. Files stay refused.
+- Verified end to end in Chromium against QEMU 8.2: text both ways through a minimal vdagent
+  in the guest, and a 440 Hz guest tone measured at 441 Hz in the browser.
+- USB forwarding is left to the native client (§5): WebUSB can't claim HID, storage or smart
+  card devices.
+
 ---
 
 ## 7. Risks and open questions

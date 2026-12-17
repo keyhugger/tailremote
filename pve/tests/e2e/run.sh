@@ -19,6 +19,9 @@
 # Scenario C - tier 1: the Linux guest on virtio-gpu with the D-Bus display. Typing must work
 #   through QEMU's Keyboard interface, a 60 Hz guest animation must reach the browser at
 #   >= MIN_FPS_DBUS, and a resize request must change the guest resolution and the stream.
+#   The VM also has an HDA sound card on `-audiodev dbus` and a qemu-vdagent clipboard channel:
+#   a 440 Hz tone played in the guest must be heard in the browser, and text must be copied both
+#   ways between the browser's clipboard and the guest's (minimal) vdagent.
 set -euo pipefail
 
 AGENT=$(realpath "${1:?usage: run.sh <tailremote-pve> [work-dir]}")
@@ -66,7 +69,8 @@ EOF
   python3 "$HERE/mkcpio.py" "$I" "$GUEST/initramfs.gz"
 fi
 
-# Tier 1 guest: same kernel + virtio-gpu modules + a 60 Hz DRM animator.
+# Tier 1 guest: same kernel + virtio-gpu and HDA sound modules, a 60 Hz DRM animator, a tone
+# player and a minimal vdagent (built against spice-protocol's headers, fetched once).
 if [ ! -f "$GUEST/initramfs-vgpu.gz" ]; then
   KVER=$(basename "$KERNEL" | sed 's/^vmlinuz-//')
   MODDIR="$GUEST/modules"
@@ -80,8 +84,34 @@ if [ ! -f "$GUEST/initramfs-vgpu.gz" ]; then
   for m in virtio_dma_buf virtio-gpu; do
     zstd -qdc "$(find "$MODDIR/root" -name "$m.ko.zst" | head -1)" > "$V/lib/modules/$m.ko"
   done
+  SND="soundcore snd snd-timer snd-pcm snd-hda-core snd-hwdep snd-hda-codec snd-intel-sdw-acpi snd-intel-dspcfg snd-hda-intel snd-hda-codec-generic"
+  mkdir -p "$V/lib/modules/snd"
+  for m in $SND; do
+    zstd -qdc "$(find "$MODDIR/root" -name "$m.ko.zst" | head -1)" > "$V/lib/modules/snd/$m.ko"
+  done
+  SPICE="$GUEST/spice-protocol"
+  if [ ! -d "$SPICE/root" ]; then
+    mkdir -p "$SPICE"
+    (cd "$SPICE" && apt-get download libspice-protocol-dev >/dev/null)
+    dpkg-deb -x "$SPICE"/libspice-protocol-dev_*.deb "$SPICE/root"
+  fi
   gcc -static -O2 "$HERE/guest/fbanim.c" -o "$V/bin/fbanim"
-  sed -i 's|mount -t devtmpfs dev /dev$|&\ninsmod /lib/modules/virtio_dma_buf.ko; insmod /lib/modules/virtio-gpu.ko\nfor i in 1 2 3 4 5 6 7 8 9 10; do [ -e /sys/class/graphics/fb0 ] \&\& break; sleep 0.5; done|' "$V/init"
+  gcc -static -O2 "$HERE/guest/tone.c" -o "$V/bin/tone" -lm
+  gcc -static -O2 -I"$SPICE/root/usr/include/spice-1" "$HERE/guest/vdfake.c" -o "$V/bin/vdfake"
+  cat > "$V/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+insmod /lib/modules/virtio_dma_buf.ko; insmod /lib/modules/virtio-gpu.ko
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /sys/class/graphics/fb0 ] && break; sleep 0.5; done
+{ clear; echo "tailremote-pve test guest: Linux $(uname -r)"; echo "framebuffer: $(cat /sys/class/graphics/fb0/virtual_size)"; echo; } >/dev/tty1
+for m in SNDMODS; do a=; [ "$m" = snd-hda-intel ] && a=single_cmd=1; insmod "/lib/modules/snd/$m.ko" $a 2>/dev/null; done
+# Emulated HDA codec probing can time out under TCG: reload the controller until a PCM shows up.
+for i in 1 2 3; do [ -e /dev/snd/pcmC0D0p ] && break; rmmod snd_hda_intel 2>/dev/null; sleep 1; insmod /lib/modules/snd/snd-hda-intel.ko single_cmd=1 2>/dev/null; sleep 2; done
+echo "guest-ready" >/dev/ttyS0
+exec setsid -c sh -i </dev/tty1 >/dev/tty1 2>&1
+EOF
+  sed -i "s|SNDMODS|$SND|" "$V/init"
   python3 "$HERE/mkcpio.py" "$V" "$GUEST/initramfs-vgpu.gz"
 fi
 
@@ -120,7 +150,11 @@ qemu-system-x86_64 -nodefaults -machine pc -vga none -device virtio-vga -device 
   -daemonize -cpu max -smp 2 -m 512 -name vgpu-guest \
   -kernel "$KERNEL" -initrd "$GUEST/initramfs-vgpu.gz" -append "console=ttyS0 quiet" \
   -serial "file:$CDIR/serial.log" -vnc "unix:$CDIR/120.vnc,password=on" \
-  -qmp "unix:$CDIR/120.qmp,server=on,wait=off" -pidfile "$CDIR/120.pid" -display dbus,p2p=yes
+  -qmp "unix:$CDIR/120.qmp,server=on,wait=off" -pidfile "$CDIR/120.pid" \
+  -audiodev dbus,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0,mixer=off \
+  -chardev qemu-vdagent,id=vdagent,name=vdagent,clipboard=on -device virtio-serial-pci \
+  -device virtserialport,chardev=vdagent,name=com.redhat.spice.0 \
+  -display dbus,p2p=yes,audiodev=snd0
 pids+=("$(cat "$CDIR/120.pid")")
 
 # ---- CLI checks ----
@@ -171,8 +205,9 @@ TOKEN_C=e2e-c-$RANDOM$RANDOM$RANDOM
 pids+=($!)
 sleep 2
 node "$HERE/viewer_e2e.mjs" linux "http://127.0.0.1:$PORT_C/?token=$TOKEN_C" "$OUT/tier1" \
-  --serial "$CDIR/serial.log" --expect any --anim 8 --min-fps "$MIN_FPS_DBUS" --resize 1000x600
-grep -q 'connected via QEMU D-Bus display' "$OUT/agent-c.log"
+  --serial "$CDIR/serial.log" --expect any --anim 8 --min-fps "$MIN_FPS_DBUS" --resize 1000x600 \
+  --audio --clipboard
+grep -q 'connected via QEMU D-Bus display.*audio, clipboard' "$OUT/agent-c.log"
 
 if grep -qE 'ERROR: AddressSanitizer|runtime error:' "$OUT"/agent-*.log; then
   echo "[e2e] sanitizer reports in agent logs"; exit 1

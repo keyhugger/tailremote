@@ -57,8 +57,15 @@ typedef struct vm_entry {
     struct tr_vm_conn *conn;
 } vm_entry_t;
 
+#define VM_MAX_AUDIO_SUBS 8
+
 struct tr_vm_conn {
     vm_entry_t *vm;
+    pthread_mutex_t audio_mu; /* guards subs; callbacks run while holding it */
+    struct {
+        tr_vm_pcm_cb cb;
+        void *ud;
+    } subs[VM_MAX_AUDIO_SUBS];
     int refs;                 /* guarded by g_mu */
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -78,6 +85,8 @@ typedef struct {
 } vm_endpoint_t;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static tr_vm_clipboard_listener g_clip_listener;
+static void *g_clip_listener_ud;
 static vm_entry_t *g_vms[VM_MAX];
 static int g_count;
 static tr_vm_options_t g_opts;
@@ -643,6 +652,27 @@ static void on_src_update(void *userdata) {
     pthread_mutex_unlock(&c->mu);
 }
 
+/* Guest audio from the source, fanned out to every subscribed session (D-Bus thread). */
+static void on_src_audio(const float *pcm, size_t frames, void *userdata) {
+    tr_vm_conn_t *c = (tr_vm_conn_t *)userdata;
+    pthread_mutex_lock(&c->audio_mu);
+    for (int i = 0; i < VM_MAX_AUDIO_SUBS; ++i) {
+        if (c->subs[i].cb) c->subs[i].cb(pcm, frames, c->subs[i].ud);
+    }
+    pthread_mutex_unlock(&c->audio_mu);
+}
+
+/* The guest copied text: hand it to the listener (pve_main pushes it to the viewers). */
+static void on_src_clipboard(void *userdata) {
+    tr_vm_conn_t *c = (tr_vm_conn_t *)userdata;
+    pthread_mutex_lock(&c->mu);
+    char *text = c->src.qd ? tr_qdbus_clipboard_get_text(c->src.qd) : NULL;
+    pthread_mutex_unlock(&c->mu);
+    tr_vm_clipboard_listener fn = g_clip_listener;
+    if (text && fn) fn(c->vm->display_id, text, g_clip_listener_ud);
+    free(text);
+}
+
 static void timed_wait(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -695,6 +725,10 @@ static void *supervisor_main(void *arg) {
                 src_destroy(&src);
                 break;
             }
+            if (src.qd) {
+                tr_qdbus_set_audio_sink(src.qd, on_src_audio, c);
+                tr_qdbus_set_clipboard_cb(src.qd, on_src_clipboard, c);
+            }
             c->src = src;
             c->seq++;
             pthread_cond_broadcast(&c->cv);
@@ -702,8 +736,9 @@ static void *supervisor_main(void *arg) {
             uint32_t w = 0, h = 0;
             src_size(&src, &w, &h);
             if (src.qd) {
-                fprintf(stderr, "[vm] %s: connected via QEMU D-Bus display (%s)\n", c->vm->display_id,
-                        tr_qdbus_name(src.qd));
+                fprintf(stderr, "[vm] %s: connected via QEMU D-Bus display (%s)%s%s\n", c->vm->display_id,
+                        tr_qdbus_name(src.qd), tr_qdbus_has_audio(src.qd) ? ", audio" : "",
+                        tr_qdbus_has_clipboard(src.qd) ? ", clipboard" : "");
             } else {
                 fprintf(stderr, "[vm] %s: connected %ux%u via VNC (%s)%s\n", c->vm->display_id, w, h,
                         src_name(&src), ep.qmp[0] && !ep.vnc[0] ? ", QMP add_client" : "");
@@ -749,6 +784,7 @@ tr_vm_conn_t *tr_vm_acquire(const char *display_id) {
     c->vm = e;
     c->refs = 1;
     pthread_mutex_init(&c->mu, NULL);
+    pthread_mutex_init(&c->audio_mu, NULL);
     pthread_cond_init(&c->cv, NULL);
     if (pthread_create(&c->supervisor, NULL, supervisor_main, c) != 0) {
         pthread_mutex_destroy(&c->mu);
@@ -774,6 +810,7 @@ void tr_vm_release(tr_vm_conn_t *c) {
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
     pthread_join(c->supervisor, NULL);
+    pthread_mutex_destroy(&c->audio_mu);
     pthread_mutex_destroy(&c->mu);
     pthread_cond_destroy(&c->cv);
     free(c);
@@ -850,4 +887,62 @@ void tr_vm_shutdown(void) {
     }
     g_count = w;
     pthread_mutex_unlock(&g_mu);
+}
+
+/* ---------- audio / clipboard ---------- */
+
+int tr_vm_audio_subscribe(tr_vm_conn_t *c, tr_vm_pcm_cb cb, void *ud) {
+    if (!c || !cb) return -1;
+    int rc = -1;
+    pthread_mutex_lock(&c->audio_mu);
+    for (int i = 0; i < VM_MAX_AUDIO_SUBS && rc != 0; ++i) {
+        if (!c->subs[i].cb) {
+            c->subs[i].cb = cb;
+            c->subs[i].ud = ud;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&c->audio_mu);
+    return rc;
+}
+
+void tr_vm_audio_unsubscribe(tr_vm_conn_t *c, tr_vm_pcm_cb cb, void *ud) {
+    if (!c) return;
+    pthread_mutex_lock(&c->audio_mu); /* after this returns, cb is never called again */
+    for (int i = 0; i < VM_MAX_AUDIO_SUBS; ++i) {
+        if (c->subs[i].cb == cb && c->subs[i].ud == ud) {
+            c->subs[i].cb = NULL;
+            c->subs[i].ud = NULL;
+        }
+    }
+    pthread_mutex_unlock(&c->audio_mu);
+}
+
+char *tr_vm_clipboard_get(tr_vm_conn_t *c) {
+    if (!c) return NULL;
+    pthread_mutex_lock(&c->mu);
+    char *t = c->src.qd ? tr_qdbus_clipboard_get_text(c->src.qd) : NULL;
+    pthread_mutex_unlock(&c->mu);
+    return t;
+}
+
+int tr_vm_clipboard_set(tr_vm_conn_t *c, const char *text, size_t len) {
+    if (!c) return -1;
+    pthread_mutex_lock(&c->mu);
+    int rc = c->src.qd ? tr_qdbus_clipboard_set_text(c->src.qd, text, len) : -1;
+    pthread_mutex_unlock(&c->mu);
+    return rc;
+}
+
+bool tr_vm_has_clipboard(tr_vm_conn_t *c) {
+    if (!c) return false;
+    pthread_mutex_lock(&c->mu);
+    bool v = c->src.qd && tr_qdbus_has_clipboard(c->src.qd);
+    pthread_mutex_unlock(&c->mu);
+    return v;
+}
+
+void tr_vm_set_clipboard_listener(tr_vm_clipboard_listener fn, void *ud) {
+    g_clip_listener_ud = ud;
+    g_clip_listener = fn;
 }

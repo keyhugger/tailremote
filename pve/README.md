@@ -16,6 +16,8 @@ It reaches each VM in one of two ways, chosen automatically per VM
 | Resize to the viewer ("Match size") | no | yes (virtio-gpu guests) |
 | Guest hardware cursor | not shown | drawn into the stream; viewer hides its own |
 | Input | VNC + QEMU scancode extension | QEMU Keyboard/Mouse interfaces (absolute or relative) |
+| Clipboard (text, both ways) | no | yes, with `clipboard=vnc` and a vdagent in the guest |
+| Audio (guest → viewer) | no | yes, with a sound card on `-audiodev dbus` |
 
 ```
  Browser (web/ viewer) ──WebRTC (H.264, DataChannel input)──┐
@@ -206,6 +208,49 @@ still scanned by QEMU at ~33 Hz and can't be resized. If the VM already has `arg
 them. Don't use `gl=on`/virgl displays yet: DMA-BUF scanouts are tier 2. VMs without the
 setting keep working over VNC.
 
+## Clipboard and audio (tier 1)
+
+Both use QEMU's own D-Bus interfaces, on the same connection as the display. The agent log says
+what each VM offers: `connected via QEMU D-Bus display (...), audio, clipboard`.
+
+**Clipboard (text).** QEMU's clipboard needs its vdagent channel, which Proxmox (8.1+) adds
+with `clipboard=vnc`, and a SPICE vdagent in the guest: `spice-vdagent` on Linux, the
+virtio-win guest tools (which include it) on Windows.
+
+```bash
+qm set <vmid> --vga virtio,clipboard=vnc
+```
+
+In the viewer, Ctrl+V sends the browser's clipboard to the VM and then the keystroke, and text
+copied in the VM is sent to the browser (written to the clipboard directly, or offered with a
+**Copy** button when the browser doesn't allow that). Only text is exchanged; pasting files or
+images into a VM is refused.
+
+**Audio.** Proxmox's `audio0` option only offers the SPICE and `none` backends, so add the
+sound card with QEMU's D-Bus backend through `args`, together with the display (replace any
+`audio0` entry so the VM doesn't get two sound cards):
+
+```bash
+qm set <vmid> --delete audio0
+```
+
+```bash
+qm set <vmid> --args '-audiodev dbus,id=snd0 -device intel-hda,id=snd -device hda-duplex,audiodev=snd0,mixer=off -display dbus,p2p=yes,audiodev=snd0'
+```
+
+On q35 machines use `ich9-intel-hda` instead of `intel-hda`. Restart the VM (`qm stop` and
+`qm start`). Windows and Linux have HDA drivers built in. The agent converts the guest's
+format to 48 kHz stereo and sends it to each viewer as Opus (128 kbps), the same audio track
+the desktop host uses; it only encodes while a viewer is watching that VM. Microphone input
+isn't supported.
+
+## USB
+
+Not supported. Forwarding a client's USB device to a VM needs a native client: browsers only
+expose WebUSB, which hides exactly the device classes people want to forward (keyboards, mice,
+storage, smart cards, webcams). Keyboard and mouse already reach the VM as input, and USB
+passthrough of devices plugged into the node stays a Proxmox setting (`qm set --usbN`).
+
 ## Security model
 
 - **LAN only.** Signaling is plain HTTP plus a bearer token, the same as TailRemote's
@@ -214,9 +259,11 @@ setting keep working over VNC.
   remote access come with the broker (phase 2).
 - **Root on the hypervisor.** The token grants console access to every VM on the node,
   including keyboard input. Treat it like Proxmox root credentials.
-- **No file transfer.** The desktop host's upload/clipboard/drop endpoints would write
-  viewer-supplied files onto the node's filesystem, so the agent refuses them (`501`) without
-  reading the body (`src/vm_transfer.c`).
+- **No file transfer.** The desktop host's upload/drop endpoints would write viewer-supplied
+  files onto the node's filesystem, so the agent refuses them (`501`) without reading the body
+  (`src/vm_transfer.c`). The clipboard endpoint accepts text only, keeps it in memory and hands
+  it to the VM the viewer's session is watching (from the `X-TailRemote-Session` header, checked
+  against the caller's address).
 - **Untrusted sizes from QEMU are bounded.** RFB rects must lie inside the framebuffer, and
   D-Bus shared-memory scanouts are only mapped when the fd really holds them (a short map would
   otherwise crash the agent).
@@ -239,6 +286,8 @@ Everything below is automated in `tests/e2e/run.sh`. **Not yet run on an actual 
 | VM reset mid-session (VNC): stream follows 1024×768 → 720×400 → 1024×768 | pass |
 | Tier 1, guest animating at 60 Hz (DRM, dirty rects), same VM | **D-Bus 59.3 fps encoded / 56–59 fps presented; VNC 30 fps** |
 | Tier 1, resize request: guest (virtio-gpu) switches resolution, stream follows | pass |
+| Tier 1 clipboard: browser → VM (Ctrl+V) and VM → browser, through a vdagent in the guest | pass |
+| Tier 1 audio: 440 Hz tone played in the guest (HDA), measured in the browser with WebAudio | 441 Hz, −23 dB |
 | Agent CPU, x264, Release build | ~0.6 core at 60 fps (1280×800 source, D-Bus); ≤ 0.27 core at 1024×768 / 25 fps (VNC); ~3 % static |
 | ASan/UBSan across unit + e2e runs | clean |
 
@@ -263,6 +312,11 @@ the thread count with `TR_X264_THREADS`.
 - **Guest hardware cursors** in real guests: the compositing is unit-tested, but the test
   guests use text consoles without a pointer.
 - **GUI guests (Windows/GNOME) under KVM.** The tests use emulated (TCG) Linux guests.
+- **The real spice-vdagent / Windows guest tools.** The clipboard tests use a minimal vdagent
+  (`tests/e2e/guest/vdfake.c`) speaking the same protocol.
+- **Clipboard over plain HTTP from another machine.** Browsers only allow clipboard access
+  from secure contexts (HTTPS or localhost). The viewer then falls back to the paste event and a
+  Copy button; the automated tests run on localhost.
 
 ## Limits
 
@@ -270,8 +324,9 @@ the thread count with `TR_X264_THREADS`.
   (≤ 30 ms) of extra latency.
 - **Tier 1 (D-Bus):** needs a VM restart with the extra args. 60 fps and resize need
   virtio-gpu. No DMA-BUF zero-copy (`gl=on`) yet.
-- **Both:** no audio and no clipboard yet (QEMU's D-Bus audio/clipboard interfaces are next).
-  Live migration drops the session; reconnect after the VM lands on the other node.
+- **Tier 0 (VNC):** no audio and no clipboard.
+- **Both:** no USB forwarding, no microphone. Live migration drops the session; reconnect after
+  the VM lands on the other node.
 
 ## Changes to shared code
 
@@ -289,6 +344,13 @@ Shared files changed, each also usable by the desktop host:
     hide or show its local pointer;
   - displays can be `resizable` without being virtual: the viewer gets **Match size**, and
     `/mode` calls `tr_capture_set_display_size`, which the Wayland capture leaves unsupported.
+- `linux/include/tr_audio.h`, `tr_audio_pipewire.c`, `tr_host_media.c`, `tr_host_sessions.c`:
+  audio can follow the session's display (`tr_audio_create_for_display`,
+  `tr_audio_set_display`); the desktop host ignores the display and captures as before.
+- `linux/src/host/tr_host.c`, `tr_host.h`: `tr_host_send_display_message` sends a DataChannel
+  message to the sessions watching one display (used for VM → viewer clipboard text).
+- `web/transfer-clipboard.js`: clipboard requests carry the session id
+  (`X-TailRemote-Session`) so a host with one clipboard per display can pick the right one.
 
 ## Tests
 

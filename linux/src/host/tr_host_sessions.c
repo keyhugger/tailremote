@@ -287,6 +287,9 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         if (s->input) {
             tr_input_set_output(s->input, s->display_id);
         }
+        if (s->audio) {
+            tr_audio_set_display(s->audio, s->display_id);
+        }
         tr_capture_t *new_cap = tr_host_create_capture(s);
         int crc = new_cap ? tr_capture_start(new_cap) : -1;
         if (crc == 0) {

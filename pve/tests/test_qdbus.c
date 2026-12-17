@@ -15,6 +15,7 @@
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,18 @@ static const char k_fake_xml[] =
     "  <method name='RelMotion'><arg type='i' direction='in'/><arg type='i' direction='in'/></method>"
     "  <property name='IsAbsolute' type='b' access='read'/>"
     " </interface>"
+    " <interface name='org.qemu.Display1.Clipboard'>"
+    "  <method name='Register'/>"
+    "  <method name='Unregister'/>"
+    "  <method name='Grab'><arg type='u' direction='in'/><arg type='u' direction='in'/><arg type='as' direction='in'/></method>"
+    "  <method name='Release'><arg type='u' direction='in'/></method>"
+    "  <method name='Request'><arg type='u' direction='in'/><arg type='as' direction='in'/>"
+    "   <arg type='s' direction='out'/><arg type='ay' direction='out'/></method>"
+    " </interface>"
+    " <interface name='org.qemu.Display1.Audio'>"
+    "  <method name='RegisterOutListener'><arg type='h' direction='in'/></method>"
+    "  <property name='Interfaces' type='as' access='read'/>"
+    " </interface>"
     "</node>";
 
 typedef struct {
@@ -66,10 +79,12 @@ typedef struct {
     GMainLoop *loop;
     GDBusConnection *conn;
     GDBusConnection *lconn; /* fake QEMU -> our Listener */
+    GDBusConnection *aconn; /* fake QEMU -> our AudioOutListener */
     int listener_fd;
+    int audio_fd;
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    char calls[64][64];
+    char calls[512][96];
     int ncalls;
     bool ready;
 } fake_t;
@@ -78,10 +93,22 @@ static void record(fake_t *f, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     pthread_mutex_lock(&f->mu);
-    if (f->ncalls < 64) vsnprintf(f->calls[f->ncalls++], 64, fmt, ap);
+    if (f->ncalls < 512) vsnprintf(f->calls[f->ncalls++], 96, fmt, ap);
     pthread_cond_broadcast(&f->cv);
     pthread_mutex_unlock(&f->mu);
     va_end(ap);
+}
+
+static GDBusConnection *server_handshake(int fd) {
+    GSocket *s = g_socket_new_from_fd(fd, NULL);
+    GSocketConnection *sc = g_socket_connection_factory_create_connection(s);
+    gchar *guid = g_dbus_generate_guid();
+    GDBusConnection *c = g_dbus_connection_new_sync(G_IO_STREAM(sc), guid, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER,
+                                                    NULL, NULL, NULL);
+    g_free(guid);
+    g_object_unref(sc);
+    g_object_unref(s);
+    return c;
 }
 
 static gboolean start_listener(gpointer ud) {
@@ -119,6 +146,51 @@ static void fake_method(GDBusConnection *c, const gchar *sender, const gchar *pa
         start_listener(f);
         return;
     }
+    if (strcmp(method, "RegisterOutListener") == 0) {
+        gint32 h;
+        g_variant_get(p, "(h)", &h);
+        GUnixFDList *fds = g_dbus_message_get_unix_fd_list(g_dbus_method_invocation_get_message(inv));
+        f->audio_fd = g_unix_fd_list_get(fds, h, NULL);
+        g_dbus_method_invocation_return_value(inv, NULL);
+        GDBusConnection *a = server_handshake(f->audio_fd);
+        pthread_mutex_lock(&f->mu);
+        f->aconn = a;
+        pthread_cond_broadcast(&f->cv);
+        pthread_mutex_unlock(&f->mu);
+        return;
+    }
+    if (strcmp(method, "Register") == 0 && strcmp(short_iface, "Clipboard") == 0) {
+        /* Like QEMU: talk to the client's Clipboard object before answering Register.
+         * A client that blocks on Register here deadlocks (regression test). */
+        GVariant *x = g_dbus_connection_call_sync(c, NULL, "/org/qemu/Display1/Clipboard",
+                                                  "org.freedesktop.DBus.Introspectable", "Introspect", NULL,
+                                                  G_VARIANT_TYPE("(s)"), 0, 2000, NULL, NULL);
+        record(f, "Clipboard.Register client-reachable=%d", x != NULL);
+        if (x) g_variant_unref(x);
+        g_dbus_method_invocation_return_value(inv, NULL);
+        return;
+    }
+    if (strcmp(method, "Grab") == 0) {
+        guint32 sel, serial;
+        const gchar **mimes = NULL;
+        g_variant_get(p, "(uu^a&s)", &sel, &serial, &mimes);
+        record(f, "Clipboard.Grab %u %u %s", sel, serial, mimes && mimes[0] ? mimes[0] : "-");
+        g_free(mimes);
+        g_dbus_method_invocation_return_value(inv, NULL);
+        return;
+    }
+    if (strcmp(method, "Request") == 0) {
+        static const char guest[] = "guest text";
+        record(f, "Clipboard.Request");
+        g_dbus_method_invocation_return_value(
+            inv, g_variant_new("(s@ay)", "text/plain;charset=utf-8",
+                               g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, guest, sizeof(guest) - 1, 1)));
+        return;
+    }
+    if (strcmp(short_iface, "Clipboard") == 0 && (strcmp(method, "Unregister") == 0 || strcmp(method, "Release") == 0)) {
+        g_dbus_method_invocation_return_value(inv, NULL);
+        return;
+    }
     if (strcmp(method, "SetUIInfo") == 0) {
         guint16 wmm, hmm;
         gint32 xo, yo;
@@ -151,6 +223,7 @@ static GVariant *fake_prop(GDBusConnection *c, const gchar *sender, const gchar 
     }
     if (strcmp(prop, "Type") == 0) return g_variant_new_string("Graphic");
     if (strcmp(prop, "IsAbsolute") == 0) return g_variant_new_boolean(TRUE);
+    if (strcmp(prop, "Interfaces") == 0) return g_variant_new_strv(NULL, 0);
     return NULL;
 }
 
@@ -181,6 +254,10 @@ static void *fake_main(void *arg) {
         g_dbus_connection_register_object(f->conn, "/org/qemu/Display1/Console_0", node->interfaces[i],
                                           &k_fake_vtable, f, NULL, NULL);
     }
+    g_dbus_connection_register_object(f->conn, "/org/qemu/Display1/Clipboard", node->interfaces[4], &k_fake_vtable, f,
+                                      NULL, NULL);
+    g_dbus_connection_register_object(f->conn, "/org/qemu/Display1/Audio", node->interfaces[5], &k_fake_vtable, f,
+                                      NULL, NULL);
     g_dbus_connection_start_message_processing(f->conn);
     pthread_mutex_lock(&f->mu);
     f->ready = true;
@@ -190,6 +267,10 @@ static void *fake_main(void *arg) {
     if (f->lconn) {
         g_dbus_connection_close_sync(f->lconn, NULL, NULL);
         g_object_unref(f->lconn);
+    }
+    if (f->aconn) {
+        g_dbus_connection_close_sync(f->aconn, NULL, NULL);
+        g_object_unref(f->aconn);
     }
     if (f->conn) g_object_unref(f->conn);
     g_dbus_node_info_unref(node);
@@ -243,6 +324,30 @@ static uint64_t wait_seq_above(tr_qdbus_t *q, uint64_t prev) {
     return tr_qdbus_seq(q);
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    size_t frames;
+    float first[2];
+    float last[2];
+} sink_t;
+
+static void on_pcm(const float *pcm, size_t n, void *ud) {
+    sink_t *k = (sink_t *)ud;
+    pthread_mutex_lock(&k->mu);
+    if (k->frames == 0 && n) { k->first[0] = pcm[0]; k->first[1] = pcm[1]; }
+    if (n) { k->last[0] = pcm[(n - 1) * 2]; k->last[1] = pcm[(n - 1) * 2 + 1]; }
+    k->frames += n;
+    pthread_mutex_unlock(&k->mu);
+}
+
+static int g_clip_events;
+static void on_clip(void *ud) { (void)ud; __atomic_add_fetch(&g_clip_events, 1, __ATOMIC_SEQ_CST); }
+
+static GVariant *acall(fake_t *f, const char *method, GVariant *args) {
+    return g_dbus_connection_call_sync(f->aconn, NULL, "/org/qemu/Display1/AudioOutListener",
+                                       "org.qemu.Display1.AudioOutListener", method, args, NULL, 0, 3000, NULL, NULL);
+}
+
 #define FMT_X8R8G8B8 0x20020888u
 #define FMT_R5G6B5 0x10020565u
 
@@ -260,7 +365,13 @@ int main(void) {
     pthread_create(&ft, NULL, fake_main, &f);
 
     char err[256];
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_MONOTONIC, &c0);
     tr_qdbus_t *q = tr_qdbus_connect(sv[0], 3000, NULL, NULL, err, sizeof(err));
+    clock_gettime(CLOCK_MONOTONIC, &c1);
+    /* A client that blocked on Clipboard.Register would only return after the 3 s timeout. */
+    double connect_ms = (double)(c1.tv_sec - c0.tv_sec) * 1e3 + (double)(c1.tv_nsec - c0.tv_nsec) / 1e6;
+    CHECK(connect_ms < 1500.0);
     if (!q) {
         fprintf(stderr, "connect failed: %s\n", err);
         return 1;
@@ -269,7 +380,7 @@ int main(void) {
     CHECK(tr_qdbus_alive(q));
     CHECK(strcmp(tr_qdbus_transport(q), "none") == 0);
     pthread_mutex_lock(&f.mu);
-    while (!f.lconn) pthread_cond_wait(&f.cv, &f.mu);
+    while (!f.lconn || !f.aconn) pthread_cond_wait(&f.cv, &f.mu);
     pthread_mutex_unlock(&f.mu);
 
     /* QEMU 9+ asks which optional interfaces the listener implements. */
@@ -427,6 +538,92 @@ int main(void) {
     CHECK(tr_qdbus_copy_frame(q, &buf, &cap, &w, &h, &cur) == 0);
     tr_qdbus_size(q, &w, &h);
     CHECK(w == 0 && h == 0);
+
+    /* ---- clipboard (QEMU's Clipboard peer protocol) ---- */
+    CHECK(tr_qdbus_has_clipboard(q));
+    CHECK(wait_call(&f, "Clipboard.Register client-reachable=1"));
+    tr_qdbus_set_clipboard_cb(q, on_clip, NULL);
+    const gchar *text_mimes[] = { "text/plain;charset=utf-8", NULL };
+    /* Guest copies (serial 5): the client fetches the text at once and notifies. */
+    r = g_dbus_connection_call_sync(f.conn, NULL, "/org/qemu/Display1/Clipboard", "org.qemu.Display1.Clipboard", "Grab",
+                                    g_variant_new("(uu^as)", 0u, 5u, text_mimes), NULL, 0, 3000, NULL, &e);
+    if (r) g_variant_unref(r);
+    CHECK(wait_call(&f, "Clipboard.Request"));
+    for (int i = 0; i < 100 && !__atomic_load_n(&g_clip_events, __ATOMIC_SEQ_CST); ++i) usleep(5000);
+    char *ct = tr_qdbus_clipboard_get_text(q);
+    CHECK(ct && strcmp(ct, "guest text") == 0);
+    free(ct);
+    /* A stale grab (lower serial) is discarded: no new request. */
+    r = g_dbus_connection_call_sync(f.conn, NULL, "/org/qemu/Display1/Clipboard", "org.qemu.Display1.Clipboard", "Grab",
+                                    g_variant_new("(uu^as)", 0u, 3u, text_mimes), NULL, 0, 3000, NULL, &e);
+    if (r) g_variant_unref(r);
+    usleep(100000);
+    pthread_mutex_lock(&f.mu);
+    int requests = 0;
+    for (int i = 0; i < f.ncalls; ++i) requests += strcmp(f.calls[i], "Clipboard.Request") == 0;
+    pthread_mutex_unlock(&f.mu);
+    CHECK(requests == 0);
+    /* Viewer pastes: the client grabs with the next serial and serves the text on request. */
+    CHECK(tr_qdbus_clipboard_set_text(q, "viewer text", 11) == 0);
+    CHECK(wait_call(&f, "Clipboard.Grab 0 6 text/plain;charset=utf-8"));
+    r = g_dbus_connection_call_sync(f.conn, NULL, "/org/qemu/Display1/Clipboard", "org.qemu.Display1.Clipboard",
+                                    "Request", g_variant_new("(u^as)", 0u, text_mimes), G_VARIANT_TYPE("(say)"), 0,
+                                    3000, NULL, &e);
+    CHECK(r != NULL);
+    if (r) {
+        const gchar *mime = NULL;
+        GVariant *data = NULL;
+        g_variant_get(r, "(&s@ay)", &mime, &data);
+        gsize dl = 0;
+        const char *dp = g_variant_get_fixed_array(data, &dl, 1);
+        CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0 && dl == 11 && memcmp(dp, "viewer text", 11) == 0);
+        g_variant_unref(data);
+        g_variant_unref(r);
+    }
+    g_clear_error(&e);
+
+    /* ---- audio: 24 kHz S16LE stereo with volume -> 48 kHz float; then 48 kHz F32 mono ---- */
+    CHECK(tr_qdbus_has_audio(q));
+    sink_t k = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    tr_qdbus_set_audio_sink(q, on_pcm, &k);
+    r = acall(&f, "Init", g_variant_new("(tybbuyuub)", (guint64)1, (guchar)16, TRUE, FALSE, 24000u, (guchar)2, 4u, 96000u, FALSE));
+    CHECK(r != NULL);
+    if (r) g_variant_unref(r);
+    const guchar vol[2] = { 255, 51 }; /* left 100 %, right 20 % */
+    r = acall(&f, "SetVolume", g_variant_new("(tb@ay)", (guint64)1, FALSE,
+                                             g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, vol, 2, 1)));
+    if (r) g_variant_unref(r);
+    int16_t pcm16[2400 * 2];
+    for (int i = 0; i < 2400; ++i) { pcm16[i * 2] = 16384; pcm16[i * 2 + 1] = -16384; }
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        r = acall(&f, "Write", g_variant_new("(t@ay)", (guint64)1,
+                                             g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pcm16, sizeof(pcm16), 1)));
+        if (r) g_variant_unref(r);
+    }
+    pthread_mutex_lock(&k.mu);
+    /* 2 x 100 ms at 24 kHz -> ~9600 frames at 48 kHz (resampler holds back at most one) */
+    CHECK(k.frames >= 9596 && k.frames <= 9600);
+    CHECK(fabsf(k.last[0] - 0.5f) < 0.001f && fabsf(k.last[1] - (-0.5f * 0.2f)) < 0.001f);
+    pthread_mutex_unlock(&k.mu);
+    r = acall(&f, "Fini", g_variant_new("(t)", (guint64)1));
+    if (r) g_variant_unref(r);
+    r = acall(&f, "Init", g_variant_new("(tybbuyuub)", (guint64)2, (guchar)32, TRUE, TRUE, 48000u, (guchar)1, 4u, 192000u, FALSE));
+    if (r) g_variant_unref(r);
+    float mono[480];
+    for (int i = 0; i < 480; ++i) mono[i] = -0.25f;
+    pthread_mutex_lock(&k.mu);
+    k.frames = 0;
+    pthread_mutex_unlock(&k.mu);
+    r = acall(&f, "Write", g_variant_new("(t@ay)", (guint64)2,
+                                         g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, mono, sizeof(mono), 1)));
+    if (r) g_variant_unref(r);
+    pthread_mutex_lock(&k.mu);
+    CHECK(k.frames == 480 && k.first[0] == -0.25f && k.first[1] == -0.25f); /* passthrough, mono -> both */
+    pthread_mutex_unlock(&k.mu);
+    /* Bad formats are rejected rather than misread. */
+    r = acall(&f, "Init", g_variant_new("(tybbuyuub)", (guint64)3, (guchar)24, TRUE, FALSE, 48000u, (guchar)2, 6u, 288000u, FALSE));
+    CHECK(r == NULL);
+    if (r) g_variant_unref(r);
 
     /* ---- QEMU goes away ---- */
     g_dbus_connection_close_sync(f.conn, NULL, NULL);

@@ -282,10 +282,14 @@ export function installClipboard({
   }
 
   async function fetchClipboardJson(method = 'GET', body, signal) {
+    const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
+    // Hosts with one clipboard per display (e.g. VMs) use the session to pick the right one.
+    const sessionId = getCurrent?.()?.id;
+    if (sessionId) headers['X-TailRemote-Session'] = sessionId;
     const response = await fetch('/api/clipboard', {
       method,
       cache: 'no-store',
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });

@@ -335,7 +335,7 @@ tr_capture_t *tr_host_create_capture(tr_session_t *s) {
 }
 
 void tr_host_start_audio(tr_session_t *s) {
-    s->audio = tr_audio_create(on_audio_packet, s);
+    s->audio = tr_audio_create_for_display(s->display_id, on_audio_packet, s);
     if (s->audio) tr_audio_start(s->audio);
 }
 

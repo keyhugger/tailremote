@@ -11,6 +11,10 @@
 //            --anim <seconds> runs the guest's DRM animator (fbanim, 60 Hz with dirty-rect
 //                             flushes) and reports guest, agent and browser frame rates;
 //            --min-fps <n>    fails when the browser presented fewer than n fps during it.
+//            --audio          the guest plays 440 Hz (guest `tone`); the browser must receive it
+//                             (Web Audio FFT on the received stream).
+//            --clipboard      browser -> VM (Ctrl+V) and VM -> browser text via the guest's vdagent
+//                             (guest `vdfake`).
 //            --resize <WxH>   asks the host to resize the guest (what the viewer's "Match size"
 //                             does; needs the D-Bus display + virtio-gpu) and checks the stream
 //                             follows. The aspect ratio is compared: headless Chromium only
@@ -156,10 +160,49 @@ const sessionStats = async (page) => {
 const waitVideo = (page, pred, timeout = 30000) =>
   page.waitForFunction(pred, null, { timeout, polling: 100 });
 
+// Dominant frequency and level of the received audio track, measured in the page.
+const measureAudio = (ms) => new Promise((resolve) => {
+  const v = document.querySelector('video');
+  const track = v?.srcObject?.getAudioTracks?.()[0];
+  if (!track) return resolve({ error: 'no audio track' });
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(new MediaStream([track]));
+  const an = ctx.createAnalyser();
+  an.fftSize = 8192;
+  src.connect(an);
+  const bins = new Float32Array(an.frequencyBinCount);
+  const time = new Float32Array(an.fftSize);
+  let best = { db: -Infinity, hz: 0 }, rms = 0, n = 0;
+  const t0 = performance.now();
+  const tick = () => {
+    an.getFloatFrequencyData(bins);
+    an.getFloatTimeDomainData(time);
+    let ss = 0;
+    for (const x of time) ss += x * x;
+    rms = Math.max(rms, Math.sqrt(ss / time.length));
+    for (let i = 1; i < bins.length; i++) {
+      if (bins[i] > best.db) best = { db: bins[i], hz: (i * ctx.sampleRate) / an.fftSize };
+    }
+    n++;
+    if (performance.now() - t0 < ms) setTimeout(tick, 50);
+    else { ctx.close(); resolve({ hz: Math.round(best.hz), db: Math.round(best.db), rms: Number(rms.toFixed(3)), n }); }
+  };
+  ctx.resume().then(tick);
+});
+
 const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 900 },
+    permissions: ['clipboard-read', 'clipboard-write'],
+  });
   page.on('console', (m) => { if (m.type() === 'error') console.log('[page]', m.text()); });
+  page.on('response', async (res) => {
+    if (!res.url().includes('/api/clipboard')) return;
+    const req = res.request();
+    console.log(`[clipboard] ${req.method()} -> ${res.status()} session-header=${Boolean(req.headers()['x-tailremote-session'])}` +
+      (res.status() >= 400 ? ` ${(await res.text().catch(() => '')).slice(0, 160)}` : ''));
+  });
   const t0 = Date.now();
   await page.goto(url);
   await waitVideo(page, () => {
@@ -208,6 +251,35 @@ try {
       if (!ok2) fail('typed command (modifier flags only) not found on the guest serial port');
     }
 
+    if (rest.includes('--clipboard') && serial) {
+      // Runs before anything presses Ctrl+C: the viewer treats Ctrl+C as "the remote copied"
+      // and then (by design) won't overwrite the remote clipboard on the next Ctrl+V.
+      // Browser -> VM: the guest agent waits for an offer; Ctrl+V in the viewer pushes the
+      // browser's clipboard to the VM first (viewer protocol), the guest then pastes it.
+      const toVm = 'from-browser-' + Date.now().toString(36);
+      await typeWithShiftKey(page, 'vdfake paste 20 > /dev/ttyS0 &');
+      await page.keyboard.press('Enter');
+      await sleep(800);
+      await page.evaluate((t) => navigator.clipboard.writeText(t), toVm);
+      await page.keyboard.press('Control+V');
+      const okIn = await waitSerial(serial, `vdfake-paste:${toVm}`);
+      console.log(`clipboard browser -> VM: ${okIn ? 'yes' : 'NO'} (${toVm})`);
+      if (!okIn) fail('browser clipboard did not reach the guest');
+
+      // VM -> browser: the guest copies; the viewer must end up with it in its clipboard.
+      const fromVm = 'from-guest-' + Date.now().toString(36);
+      await page.keyboard.press('Enter');
+      await typeWithShiftKey(page, `vdfake copy ${fromVm} 10 > /dev/ttyS0 &`);
+      await page.keyboard.press('Enter');
+      let got = '';
+      for (let i = 0; i < 40 && got !== fromVm; i++) {
+        await sleep(250);
+        got = await page.evaluate(() => navigator.clipboard.readText().catch((e) => 'ERR ' + e.message));
+      }
+      console.log(`clipboard VM -> browser: ${got === fromVm ? 'yes' : 'NO'} (${got})`);
+      if (got !== fromVm) fail('guest clipboard did not reach the browser');
+    }
+
     // Sustained motion: the guest scrolls text for a while; measure browser + agent side.
     await typeWithShiftKey(page, 'i=0; while [ $i -lt 4000 ]; do echo "scroll $i $(cat /proc/uptime)"; i=$((i+1)); done');
     await page.keyboard.press('Enter');
@@ -249,6 +321,17 @@ try {
       const minFps = Number(opt('--min-fps') || 0);
       if (minFps && presented / (windowMs / 1000) < minFps) fail(`animation below ${minFps} fps in the browser`);
       await page.screenshot({ path: `${outDir}/linux-anim.png` });
+    }
+
+    if (rest.includes('--audio') && serial) {
+      await page.keyboard.press('Control+C');
+      await typeWithShiftKey(page, 'tone 6 440 > /dev/ttyS0 2>&1 &');
+      await page.keyboard.press('Enter');
+      await sleep(1500);
+      const a = await page.evaluate(measureAudio, 3000);
+      console.log(`audio in the browser: ${JSON.stringify(a)}`);
+      if (a.error || Math.abs(a.hz - 440) > 15 || a.rms < 0.02) fail('440 Hz guest tone not received in the browser');
+      await sleep(2500);
     }
 
     const resize = opt('--resize');

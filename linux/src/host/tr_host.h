@@ -32,6 +32,10 @@ uint16_t tr_host_http_port(const tr_host_t *host);
 const char *tr_host_url(const tr_host_t *host);
 const char *tr_host_direct_token(const tr_host_t *host);
 
+/* Send a DataChannel control message (UTF-8 JSON) to every connected session showing
+ * display_id. Returns the number of sessions it was sent to. */
+int tr_host_send_display_message(tr_host_t *host, const char *display_id, const char *msg, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

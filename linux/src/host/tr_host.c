@@ -709,3 +709,17 @@ const char *tr_host_url(const tr_host_t *host) {
 const char *tr_host_direct_token(const tr_host_t *host) {
     return host ? host->direct_token : "";
 }
+
+int tr_host_send_display_message(tr_host_t *host, const char *display_id, const char *msg, size_t len) {
+    if (!host || !display_id || !msg) return 0;
+    int sent = 0;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (!s || !s->rtc || !atomic_load(&s->connected) || atomic_load(&s->tearing_down)) continue;
+        if (strcmp(s->display_id, display_id) != 0) continue;
+        if (tailrtc_send_datachannel(s->rtc, msg, len) == 0) sent++;
+    }
+    pthread_mutex_unlock(&host->mu);
+    return sent;
+}

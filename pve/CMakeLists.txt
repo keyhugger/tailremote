@@ -23,7 +23,7 @@ pkg_check_modules(X264 IMPORTED_TARGET x264)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 
 if(NOT DEFINED TAILREMOTE_VERSION)
-  set(TAILREMOTE_VERSION "0.2.2")
+  set(TAILREMOTE_VERSION "0.3.0")
 endif()
 
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
@@ -92,6 +92,7 @@ set(PVE_CORE_SOURCES
 set(PVE_SEAM_SOURCES
   src/vm_capture.c
   src/vm_input.c
+  src/vm_audio.c
   src/vm_transfer.c
   src/pve_stubs.c
 )

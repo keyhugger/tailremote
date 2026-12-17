@@ -10,6 +10,7 @@
 #endif
 
 #include "host/tr_host.h"
+#include "tr_json.h"
 #include "tr_encoder.h"
 #include "vm.h"
 
@@ -32,6 +33,26 @@
 #define DEFAULT_PORT 7444
 
 static volatile sig_atomic_t g_stop = 0;
+static tr_host_t *g_host;
+
+/* A guest copied text: tell every viewer of that VM (inline up to 200 KiB, else let it fetch). */
+static void on_guest_clipboard(const char *display_id, const char *text, void *userdata) {
+    (void)userdata;
+    tr_host_t *host = g_host;
+    if (!host) return;
+    size_t len = strlen(text);
+    tr_jb_t jb;
+    tr_jb_init(&jb, len + 64);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_str(&jb, "type", "clipboard-text");
+    if (len <= 200u * 1024u) tr_jb_kv_str(&jb, "text", text);
+    else tr_jb_kv_bool(&jb, "fetch", true);
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    if (json) tr_host_send_display_message(host, display_id, json, jlen);
+    free(json);
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -252,9 +273,13 @@ static int cmd_serve(const pve_opts_t *o) {
         fprintf(stderr, "Failed to create host\n");
         return 1;
     }
+    g_host = host;
+    tr_vm_set_clipboard_listener(on_guest_clipboard, NULL);
     if (tr_host_start(host) != 0) {
         fprintf(stderr, "Failed to start HTTP server on %s:%u\n", listen_ip[0] ? listen_ip : "0.0.0.0",
                 (unsigned)cfg.port);
+        tr_vm_set_clipboard_listener(NULL, NULL);
+        g_host = NULL;
         tr_host_destroy(host);
         return 1;
     }
@@ -292,6 +317,8 @@ static int cmd_serve(const pve_opts_t *o) {
     while (!g_stop) nanosleep(&ts, NULL);
 
     printf("\nShutting down...\n");
+    tr_vm_set_clipboard_listener(NULL, NULL);
+    g_host = NULL;
     tr_host_destroy(host);
     tr_vm_shutdown();
     return 0;

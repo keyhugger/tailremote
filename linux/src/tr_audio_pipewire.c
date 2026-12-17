@@ -284,3 +284,13 @@ void tr_audio_destroy(tr_audio_t *audio) {
     }
     free(audio);
 }
+
+tr_audio_t *tr_audio_create_for_display(const char *display_id, tr_audio_pkt_cb on_opus_pkt, void *userdata) {
+    (void)display_id; /* desktop audio is machine-wide */
+    return tr_audio_create(on_opus_pkt, userdata);
+}
+
+void tr_audio_set_display(tr_audio_t *audio, const char *display_id) {
+    (void)audio;
+    (void)display_id;
+}

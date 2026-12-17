@@ -1,28 +1,17 @@
 /*
  * Desktop-only integrations of the Linux host that have no meaning on a hypervisor node.
- * Linked in place of PipeWire audio, Omarchy notifications/theme, sleep inhibit, Wayland
- * drag-and-drop and the upstream update checker.
+ * Linked in place of Omarchy notifications/theme, sleep inhibit, Wayland drag-and-drop and the
+ * upstream update checker. (VM audio lives in vm_audio.c.)
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
-#include "tr_audio.h"
 #include "tr_omarchy.h"
 #include "tr_wayland_dnd.h"
 #include "host/tr_update.h"
 
 #include <string.h>
-
-/* Phase 1 has no VM audio (needs QEMU's VNC audio extension or the D-Bus display). */
-tr_audio_t *tr_audio_create(tr_audio_pkt_cb on_opus_pkt, void *userdata) {
-    (void)on_opus_pkt;
-    (void)userdata;
-    return NULL;
-}
-int tr_audio_start(tr_audio_t *audio) { (void)audio; return -1; }
-void tr_audio_stop(tr_audio_t *audio) { (void)audio; }
-void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 
 int tr_omarchy_notify(const char *title, const char *body) {
     (void)title;

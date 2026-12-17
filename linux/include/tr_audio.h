@@ -18,6 +18,12 @@ int tr_audio_start(tr_audio_t *audio);
 void tr_audio_stop(tr_audio_t *audio);
 void tr_audio_destroy(tr_audio_t *audio);
 
+/* Audio of one display's source. Backends whose audio is machine-wide (PipeWire) ignore the
+ * display; per-display backends (VMs) capture that display's audio and follow
+ * tr_audio_set_display() when a session switches displays. */
+tr_audio_t *tr_audio_create_for_display(const char *display_id, tr_audio_pkt_cb on_opus_pkt, void *userdata);
+void tr_audio_set_display(tr_audio_t *audio, const char *display_id);
+
 #ifdef __cplusplus
 }
 #endif

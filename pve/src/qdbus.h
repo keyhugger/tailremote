@@ -62,6 +62,20 @@ int tr_qdbus_key(tr_qdbus_t *q, uint32_t qnum, bool down);
 /* Ask the guest to switch to width x height (Console.SetUIInfo). */
 int tr_qdbus_request_size(tr_qdbus_t *q, uint32_t width, uint32_t height);
 
+/* Guest audio (VMs with `-audiodev dbus` wired to the D-Bus display): interleaved stereo float at
+ * 48 kHz, delivered on the D-Bus thread. One sink per source (the VM registry fans it out). */
+typedef void (*tr_qdbus_audio_cb)(const float *pcm, size_t frames, void *userdata);
+void tr_qdbus_set_audio_sink(tr_qdbus_t *q, tr_qdbus_audio_cb cb, void *userdata);
+bool tr_qdbus_has_audio(tr_qdbus_t *q);
+
+/* Text clipboard (needs the qemu-vdagent chardev and a vdagent in the guest). The callback fires on
+ * the D-Bus thread after the guest copied text; read it with tr_qdbus_clipboard_get_text(). */
+typedef void (*tr_qdbus_clipboard_cb)(void *userdata);
+void tr_qdbus_set_clipboard_cb(tr_qdbus_t *q, tr_qdbus_clipboard_cb cb, void *userdata);
+bool tr_qdbus_has_clipboard(tr_qdbus_t *q);
+char *tr_qdbus_clipboard_get_text(tr_qdbus_t *q); /* malloc'd; NULL when empty */
+int tr_qdbus_clipboard_set_text(tr_qdbus_t *q, const char *text, size_t len);
+
 /* Convert one row of a pixman-format scanline to XRGB8888. Returns false for unsupported
  * formats. Exposed for tests. */
 bool tr_qdbus_convert_row(uint32_t pixman_format, const uint8_t *src, uint8_t *dst, uint32_t width);

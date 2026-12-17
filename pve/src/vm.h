@@ -89,6 +89,22 @@ int tr_vm_key(tr_vm_conn_t *conn, uint32_t keysym, uint32_t xt_code, bool down);
 /* Ask the guest to change resolution (D-Bus display only; -1 otherwise). */
 int tr_vm_request_size(tr_vm_conn_t *conn, uint32_t width, uint32_t height);
 
+/* Guest audio (D-Bus display with -audiodev dbus): interleaved stereo float at 48 kHz, delivered on
+ * the VM's D-Bus thread. Subscriptions survive reconnects; after unsubscribe returns the
+ * callback is not running and will not be called again. */
+typedef void (*tr_vm_pcm_cb)(const float *pcm, size_t frames, void *userdata);
+int tr_vm_audio_subscribe(tr_vm_conn_t *conn, tr_vm_pcm_cb cb, void *userdata);
+void tr_vm_audio_unsubscribe(tr_vm_conn_t *conn, tr_vm_pcm_cb cb, void *userdata);
+
+/* Text clipboard (D-Bus display + guest vdagent). get returns malloc'd text or NULL. */
+char *tr_vm_clipboard_get(tr_vm_conn_t *conn);
+int tr_vm_clipboard_set(tr_vm_conn_t *conn, const char *text, size_t len);
+bool tr_vm_has_clipboard(tr_vm_conn_t *conn);
+
+/* Called (on a VM's D-Bus thread) whenever a guest copies text. */
+typedef void (*tr_vm_clipboard_listener)(const char *display_id, const char *text, void *userdata);
+void tr_vm_set_clipboard_listener(tr_vm_clipboard_listener fn, void *userdata);
+
 /* One-off frame grab for the CLI (`snapshot`). transport receives e.g. "dbus (name)". */
 int tr_vm_snapshot(const char *display_id, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
                    char *transport, size_t transport_cap, char *err, size_t err_cap);

@@ -27,7 +27,10 @@ call, so VNC passwords are never used or changed:
 (tier 1), when the VM runs with
 .BR "\-display dbus,p2p=yes" :
 frames pushed by QEMU (60 fps with virtio-gpu), guest resize ("Match size" in the viewer),
-guest hardware cursor.
+guest hardware cursor, text clipboard in both directions (with
+.B clipboard=vnc
+and a SPICE vdagent in the guest) and guest audio (with a sound card on
+.BR "\-audiodev dbus" ).
 .IP \(bu 2
 .B VNC
 (tier 0) otherwise: works with every VM as Proxmox starts it, up to 30 fps.
@@ -99,7 +102,8 @@ The service. It is installed but not started:
 .SH SECURITY
 The token grants console access, including keyboard input, to every VM on the node: treat it
 like root credentials. Signaling is plain HTTP; keep the port on a management network or VPN.
-Viewer file transfer is disabled, so nothing is written to the node's filesystem.
+Viewer file transfer is disabled, so nothing is written to the node's filesystem; clipboard
+text is kept in memory and passed only to the VM the viewer is watching.
 Viewers need TCP to the port and UDP to the node (WebRTC media).
 .SH EXAMPLES
 Enable the D-Bus display on a VM (full stop/start required):
@@ -107,6 +111,17 @@ Enable the D-Bus display on a VM (full stop/start required):
 .nf
 .RS
 qm set 100 \-\-vga virtio \-\-args '\-display dbus,p2p=yes'
+qm stop 100 && qm start 100
+.RE
+.fi
+.PP
+With clipboard and audio:
+.PP
+.nf
+.RS
+qm set 100 \-\-vga virtio,clipboard=vnc \-\-delete audio0
+qm set 100 \-\-args '\-audiodev dbus,id=snd0 \-device intel\-hda,id=snd \e
+  \-device hda\-duplex,audiodev=snd0,mixer=off \-display dbus,p2p=yes,audiodev=snd0'
 qm stop 100 && qm start 100
 .RE
 .fi

@@ -73,10 +73,18 @@ set(TR_REUSED_SOURCES
 # GCC 13 + _FORTIFY_SOURCE=3 (Ubuntu default) false positive on the bounded read() loop in
 # tr_host_generate_random_hex (length is clamped to the buffer two lines earlier).
 set_source_files_properties(${TR_LINUX_DIR}/src/host/tr_host.c PROPERTIES COMPILE_OPTIONS "-Wno-stringop-overflow")
+# Software encode path: x264 glue + RGB->I420 converter/scaler (scalar, SSE2, runtime-dispatched
+# AVX2; the AVX2 file selects its ISA with a target pragma, so no global -m flags are needed).
+set(TR_X264_SOURCES
+  ${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c
+  ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv.c
+  ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv_sse2.c
+  ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv_avx2.c
+)
 if(X264_FOUND)
-  list(APPEND TR_REUSED_SOURCES ${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c)
+  list(APPEND TR_REUSED_SOURCES ${TR_X264_SOURCES})
   # The colour converter is the hot loop of the software path.
-  set_source_files_properties(${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c PROPERTIES COMPILE_OPTIONS "-O3")
+  set_source_files_properties(${TR_X264_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3")
 else()
   message(WARNING "libx264 not found: GPU-less nodes will have no video encoder")
 endif()
@@ -147,7 +155,7 @@ if(BUILD_TESTING)
   add_test(NAME pve_qdbus COMMAND test_pve_qdbus)
 
   if(X264_FOUND)
-    add_executable(test_pve_x264 tests/test_x264.c ${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c)
+    add_executable(test_pve_x264 tests/test_x264.c ${TR_X264_SOURCES})
     target_include_directories(test_pve_x264 PRIVATE "${TR_LINUX_DIR}/include")
     target_compile_definitions(test_pve_x264 PRIVATE _GNU_SOURCE)
     target_compile_options(test_pve_x264 PRIVATE ${TR_WARN})
@@ -155,10 +163,21 @@ if(BUILD_TESTING)
     add_test(NAME pve_x264 COMMAND test_pve_x264)
 
     # Sizing benchmark (not a test): ./bench_pve_x264 [frames]
-    add_executable(bench_pve_x264 tests/bench_x264.c ${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c)
-    target_include_directories(bench_pve_x264 PRIVATE "${TR_LINUX_DIR}/include")
+    add_executable(bench_pve_x264 tests/bench_x264.c ${TR_X264_SOURCES})
+    target_include_directories(bench_pve_x264 PRIVATE "${TR_LINUX_DIR}/include" "${TR_LINUX_DIR}/src/encoder")
     target_compile_definitions(bench_pve_x264 PRIVATE _GNU_SOURCE)
-    target_compile_options(bench_pve_x264 PRIVATE ${TR_WARN})
+    target_compile_options(bench_pve_x264 PRIVATE ${TR_WARN} -O3) # reference code as built originally
     target_link_libraries(bench_pve_x264 PRIVATE PkgConfig::X264 pthread m)
   endif()
+
+  # Converter/scaler exactness: every SIMD path against the original scalar code (no x264 needed).
+  add_executable(test_pve_rgb2yuv tests/test_rgb2yuv.c
+    ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv.c
+    ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv_sse2.c
+    ${TR_LINUX_DIR}/src/encoder/tr_rgb2yuv_avx2.c)
+  target_include_directories(test_pve_rgb2yuv PRIVATE "${TR_LINUX_DIR}/src/encoder")
+  target_compile_definitions(test_pve_rgb2yuv PRIVATE _GNU_SOURCE)
+  target_compile_options(test_pve_rgb2yuv PRIVATE ${TR_WARN})
+  target_link_libraries(test_pve_rgb2yuv PRIVATE pthread)
+  add_test(NAME pve_rgb2yuv COMMAND test_pve_rgb2yuv)
 endif()

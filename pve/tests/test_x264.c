@@ -49,7 +49,7 @@ static void fill(uint8_t *buf, uint32_t w, uint32_t h, int frame) {
         }
 }
 
-static void run(uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h) {
+static void run_fmt(uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h, uint32_t fmt, bool y_invert) {
     tr_encoder_cfg_t cfg = { .codec = TR_CODEC_H264, .width = enc_w, .height = enc_h, .fps = 30,
                              .bitrate_bps = 4000000, .h264_profile_idc = 100 };
     sink_t s;
@@ -63,7 +63,8 @@ static void run(uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h) 
     f.width = src_w;
     f.height = src_h;
     f.stride = src_w * 4;
-    f.drm_format = 0x34325258; /* XR24 */
+    f.drm_format = fmt;
+    f.y_invert = y_invert;
     f.shm_data = buf;
     f.shm_size = (size_t)src_w * src_h * 4;
     f.dmabuf_fd = -1;
@@ -92,10 +93,46 @@ static void run(uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h) 
     free(buf);
 }
 
+#define XR24 0x34325258u
+#define AR24 0x34325241u
+#define XB24 0x34324258u
+#define AB24 0x34324241u
+
+static void run(uint32_t src_w, uint32_t src_h, uint32_t enc_w, uint32_t enc_h) {
+    run_fmt(src_w, src_h, enc_w, enc_h, XR24, false);
+}
+
 int main(void) {
     run(720, 400, 720, 400);    /* SeaBIOS text mode, native */
     run(1920, 1080, 1280, 720); /* downscale to an H.264 level limit */
     run(801, 601, 801, 601);    /* odd sizes get even-cropped encode dims */
+    /* Every accepted pixel format, bottom-up frames, and odd sizes on both the crop and the
+     * scale path (the latter mostly for the sanitizer build). */
+    run_fmt(640, 480, 640, 480, AR24, true);
+    run_fmt(640, 480, 640, 480, XB24, false);
+    run_fmt(641, 479, 640, 478, AB24, true);
+    run_fmt(1023, 767, 802, 602, XR24, true);
+    run_fmt(1366, 768, 1366, 768, 0, false); /* drm_format 0 = XRGB */
+    {
+        /* Unsupported formats are rejected, not misread. */
+        tr_encoder_cfg_t cfg = { .codec = TR_CODEC_H264, .width = 64, .height = 64, .fps = 30, .bitrate_bps = 1000000 };
+        sink_t s;
+        memset(&s, 0, sizeof(s));
+        void *enc = tr_x264_create(&cfg, on_pkt, &s);
+        CHECK(enc != NULL);
+        uint8_t buf[64 * 64 * 4] = { 0 };
+        tr_frame_t f;
+        memset(&f, 0, sizeof(f));
+        f.width = 64;
+        f.height = 64;
+        f.stride = 64 * 4;
+        f.drm_format = 0x36314752; /* RG16 */
+        f.shm_data = buf;
+        f.shm_size = sizeof(buf);
+        f.dmabuf_fd = -1;
+        if (enc) CHECK(tr_x264_encode(enc, &f, true) != 0);
+        tr_x264_destroy(enc);
+    }
     tr_encoder_cfg_t hevc = { .codec = TR_CODEC_HEVC, .width = 640, .height = 480, .fps = 30 };
     CHECK(tr_x264_create(&hevc, on_pkt, NULL) == NULL);
     if (g_fail) return 1;

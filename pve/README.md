@@ -132,7 +132,9 @@ tailremote-pve snapshot 100 /tmp/vm100.ppm
 tailremote-pve serve --token "$(openssl rand -hex 24)"
 ```
 
-`list` shows each VM's size and transport (`dbus` or `vnc`). `serve` prints a viewer URL such
+`list` shows each VM's size and transport (`dbus` or `vnc`). VMs without a graphical display
+(`vga: serial0` / `vga: none`, common for server VMs) are shown as `no display` and are not
+offered in the viewer; use Proxmox's serial console (xterm.js) for those. `serve` prints a viewer URL such
 as `http://<node-ip>:7444/?token=...`. Open it in a browser on the same network and switch
 between VMs with the viewer's display switcher. On tier-1 VMs, the viewer's display panel offers
 **Match size**, which sets the guest resolution to the browser window.

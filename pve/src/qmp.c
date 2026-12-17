@@ -61,7 +61,7 @@ static int read_line(qmp_conn_t *c, char *out, size_t cap) {
 
 /* Wait for the command reply, skipping asynchronous {"event": ...} lines.
  * Returns 0 on success, -1 on transport failure, -3 on a QMP error reply. */
-static int read_reply(qmp_conn_t *c, char *err, size_t err_cap, const char *what) {
+static int read_reply_line(qmp_conn_t *c, char *err, size_t err_cap, const char *what, char *out, size_t out_cap) {
     char line[8192];
     for (;;) {
         int rc = read_line(c, line, sizeof(line));
@@ -70,13 +70,26 @@ static int read_reply(qmp_conn_t *c, char *err, size_t err_cap, const char *what
             return -1;
         }
         if (strstr(line, "\"event\"") && !strstr(line, "\"return\"")) continue;
-        if (strstr(line, "\"return\"")) return 0;
+        if (strstr(line, "\"return\"")) {
+            if (out && out_cap) snprintf(out, out_cap, "%s", line);
+            return 0;
+        }
         if (strstr(line, "\"error\"")) {
             const char *d = strstr(line, "\"desc\"");
             snprintf(err, err_cap, "QMP %s failed: %.200s", what, d ? d : line);
             return -3;
         }
     }
+}
+
+static int read_reply(qmp_conn_t *c, char *err, size_t err_cap, const char *what) {
+    return read_reply_line(c, err, err_cap, what, NULL, 0);
+}
+
+/* QEMU accepts `add_client protocol=vnc` even when the VM has no VNC server, and then
+ * silently drops the socket. Ask first, so display-less VMs fail fast and recognisably. */
+static bool vnc_enabled(const char *reply) {
+    return !(strstr(reply, "\"enabled\": false") || strstr(reply, "\"enabled\":false"));
 }
 
 static int send_str(int fd, const char *s, int pass_fd) {
@@ -155,6 +168,18 @@ int tr_qmp_add_client(const char *qmp_path, const char *protocol, int timeout_ms
     if (send_str(c.fd, "{\"execute\":\"qmp_capabilities\"}\n", -1) != 0 ||
         read_reply(&c, err, err_cap, "qmp_capabilities") != 0) {
         goto fail;
+    }
+    if (strcmp(protocol, "vnc") == 0) {
+        char reply[8192];
+        if (send_str(c.fd, "{\"execute\":\"query-vnc\"}\n", -1) != 0 ||
+            read_reply_line(&c, err, err_cap, "query-vnc", reply, sizeof(reply)) != 0) {
+            goto fail;
+        }
+        if (!vnc_enabled(reply)) {
+            snprintf(err, err_cap, "VM has no VNC display");
+            if (no_such_display) *no_such_display = true;
+            goto fail;
+        }
     }
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
         snprintf(err, err_cap, "socketpair: %s", strerror(errno));

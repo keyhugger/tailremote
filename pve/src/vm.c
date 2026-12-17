@@ -46,6 +46,8 @@ typedef struct vm_entry {
     vm_dbus_mode_t dbus_mode;
     int64_t dbus_absent_ms; /* last time QEMU reported no D-Bus display (0 = never) */
     char transport[8];      /* "dbus" / "vnc" of the last successful connection */
+    char no_display[48];    /* config says there is no graphical console, e.g. "vga: serial0" */
+    int64_t no_display_ms;  /* last time QEMU reported neither VNC nor D-Bus display (0 = never) */
     bool from_scan;
     bool present;
     uint32_t w;
@@ -208,8 +210,32 @@ static bool pid_file_alive(const char *path) {
     return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
-static void read_pve_name(const char *vmid, char *out, size_t cap) {
+/* Display type from a Proxmox `vga:` value: "serial0", "std,memory=32" or "type=none,...". */
+static void pve_vga_type(const char *value, char *out, size_t cap) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", value);
     out[0] = '\0';
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (strncmp(tok, "type=", 5) == 0) {
+            snprintf(out, cap, "%s", tok + 5);
+            return;
+        }
+        if (!strchr(tok, '=') && !out[0]) snprintf(out, cap, "%s", tok);
+    }
+}
+
+/* VMs with `vga: none` or `vga: serialN` have no graphical console (QEMU gets no VNC server):
+ * nothing to stream. Proxmox offers their serial terminal (xterm.js) instead. */
+static bool pve_vga_is_headless(const char *type) {
+    if (strcmp(type, "none") == 0) return true;
+    if (strncmp(type, "serial", 6) == 0 && type[6] >= '0' && type[6] <= '9') return true;
+    return false;
+}
+
+static void read_pve_conf(const char *vmid, char *name, size_t name_cap, char *vga, size_t vga_cap) {
+    name[0] = '\0';
+    vga[0] = '\0';
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.conf", g_conf_dir, vmid);
     FILE *f = fopen(path, "r");
@@ -217,14 +243,13 @@ static void read_pve_name(const char *vmid, char *out, size_t cap) {
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '[') break; /* snapshot sections follow the current config */
-        if (strncmp(line, "name:", 5) == 0) {
-            char *v = line + 5;
-            while (*v == ' ' || *v == '\t') ++v;
-            size_t n = strcspn(v, "\r\n");
-            v[n] = '\0';
-            snprintf(out, cap, "%s", v);
-            break;
-        }
+        line[strcspn(line, "\r\n")] = '\0';
+        char *v = strchr(line, ':');
+        if (!v) continue;
+        *v++ = '\0';
+        while (*v == ' ' || *v == '\t') ++v;
+        if (strcmp(line, "name") == 0) snprintf(name, name_cap, "%s", v);
+        else if (strcmp(line, "vga") == 0) pve_vga_type(v, vga, vga_cap);
     }
     fclose(f);
 }
@@ -261,8 +286,10 @@ static void scan_proxmox(void) {
         if (e && !e->from_scan) continue; /* explicit --vm spec wins */
         if (!e) e = new_entry_locked(found[i]);
         if (!e) break;
-        char pname[100];
-        read_pve_name(found[i], pname, sizeof(pname));
+        char pname[100], vga[32];
+        read_pve_conf(found[i], pname, sizeof(pname), vga, sizeof(vga));
+        if (pve_vga_is_headless(vga)) snprintf(e->no_display, sizeof(e->no_display), "vga: %s", vga);
+        else e->no_display[0] = '\0';
         if (pname[0]) snprintf(e->name, sizeof(e->name), "%s (%s)", pname, found[i]);
         else snprintf(e->name, sizeof(e->name), "VM %s", found[i]);
         snprintf(e->qmp, sizeof(e->qmp), "%s/%s.qmp", g_run_dir, found[i]);
@@ -340,6 +367,18 @@ static void mark_dbus_absent(const char *key, bool absent) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static void mark_no_display(const char *key) {
+    pthread_mutex_lock(&g_mu);
+    vm_entry_t *e = find_key_locked(key);
+    if (e) e->no_display_ms = now_ms();
+    pthread_mutex_unlock(&g_mu);
+}
+
+/* True when the VM is known to have nothing to stream (config, or QEMU said so recently). */
+static bool entry_no_display_locked(const vm_entry_t *e) {
+    return e->no_display[0] || (e->no_display_ms && now_ms() - e->no_display_ms < VM_DBUS_RECHECK_MS);
+}
+
 static void note_transport(const char *key, const char *transport) {
     pthread_mutex_lock(&g_mu);
     vm_entry_t *e = find_key_locked(key);
@@ -350,11 +389,14 @@ static void note_transport(const char *key, const char *transport) {
 /*
  * Connect to a VM: the QEMU D-Bus display when available (and allowed), otherwise VNC.
  * on_update may be NULL (probe). The source is started (receiving frames) on success.
+ * Returns 0, -1 on failure, or VM_ERR_NO_DISPLAY when QEMU has neither display to offer.
  */
+#define VM_ERR_NO_DISPLAY (-2)
 static int open_source(const vm_endpoint_t *ep, int timeout_ms, void (*on_update)(void *), void *ud,
                        vm_src_t *out, char *err, size_t cap) {
     memset(out, 0, sizeof(*out));
     err[0] = '\0';
+    bool dbus_absent = ep->skip_dbus || ep->dbus_mode == VM_DBUS_OFF;
     if (ep->qmp[0] && ep->dbus_mode != VM_DBUS_OFF && !(ep->skip_dbus && ep->dbus_mode == VM_DBUS_AUTO)) {
         bool absent = false;
         char derr[256];
@@ -368,6 +410,7 @@ static int open_source(const vm_endpoint_t *ep, int timeout_ms, void (*on_update
             }
         }
         if (absent) mark_dbus_absent(ep->key, true);
+        dbus_absent = absent;
         if (ep->dbus_mode == VM_DBUS_ON) {
             snprintf(err, cap, "D-Bus display: %s", derr);
             return -1;
@@ -376,7 +419,13 @@ static int open_source(const vm_endpoint_t *ep, int timeout_ms, void (*on_update
     }
     int fd = -1;
     if (ep->qmp[0] && !ep->vnc[0]) {
-        fd = tr_qmp_vnc_add_client(ep->qmp, timeout_ms, err, cap);
+        bool vnc_absent = false;
+        fd = tr_qmp_add_client(ep->qmp, "vnc", timeout_ms, err, cap, &vnc_absent);
+        if (fd < 0 && vnc_absent && dbus_absent) {
+            mark_no_display(ep->key);
+            snprintf(err, cap, "no graphical display (QEMU has no VNC or D-Bus display)");
+            return VM_ERR_NO_DISPLAY;
+        }
     } else if (strncmp(ep->vnc, "unix:", 5) == 0) {
         fd = connect_unix(ep->vnc + 5, err, cap);
     } else if (ep->vnc[0]) {
@@ -456,10 +505,17 @@ int tr_vm_snapshot(const char *display_id, uint8_t **dst, size_t *cap, uint32_t 
     scan_proxmox();
     vm_endpoint_t ep;
     pthread_mutex_lock(&g_mu);
-    bool ok = endpoint_for_locked(find_display_locked(display_id), &ep);
+    vm_entry_t *se = find_display_locked(display_id);
+    bool ok = endpoint_for_locked(se, &ep);
+    char headless[48] = {0};
+    if (se && se->no_display[0]) snprintf(headless, sizeof(headless), "%s", se->no_display);
     pthread_mutex_unlock(&g_mu);
     if (!ok) {
         snprintf(err, err_cap, "unknown VM '%s'", display_id);
+        return -1;
+    }
+    if (headless[0]) {
+        snprintf(err, err_cap, "no graphical display (%s); use the Proxmox serial console", headless);
         return -1;
     }
     vm_src_t src;
@@ -502,7 +558,7 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < g_count && nprobe < 16; ++i) {
         vm_entry_t *e = g_vms[i];
-        if (!e->present || e->conn) continue;
+        if (!e->present || e->conn || entry_no_display_locked(e)) continue;
         if (e->size_known && t - e->size_ms < VM_SIZE_TTL_MS) continue;
         snprintf(probe_ids[nprobe], 64, "%s", e->display_id);
         endpoint_for_locked(e, &probe_eps[nprobe]);
@@ -513,14 +569,15 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
     for (int i = 0; i < nprobe; ++i) {
         char err[256];
         vm_src_t src;
-        bool r = open_source(&probe_eps[i], VM_PROBE_TIMEOUT_MS, NULL, NULL, &src, err, sizeof(err)) == 0;
+        int orc = open_source(&probe_eps[i], VM_PROBE_TIMEOUT_MS, NULL, NULL, &src, err, sizeof(err));
+        bool r = orc == 0;
         uint32_t w = 0, h = 0;
         if (r) {
             src_wait_first_frame(&src, VM_PROBE_TIMEOUT_MS);
             src_size(&src, &w, &h);
             src_destroy(&src);
             r = w && h;
-        } else {
+        } else if (orc != VM_ERR_NO_DISPLAY) {
             fprintf(stderr, "[vm] probe %s: %s\n", probe_ids[i], err);
         }
         pthread_mutex_lock(&g_mu);
@@ -566,6 +623,10 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
             }
         }
         o->resizable = strcmp(o->transport, "dbus") == 0;
+        if (entry_no_display_locked(e) && !o->connected) {
+            o->no_display = true;
+            snprintf(o->note, sizeof(o->note), "%s", e->no_display[0] ? e->no_display : "no VNC/D-Bus display");
+        }
     }
     pthread_mutex_unlock(&g_mu);
     qsort(out, (size_t)n, sizeof(out[0]), cmp_entries);
@@ -670,7 +731,7 @@ tr_vm_conn_t *tr_vm_acquire(const char *display_id) {
     if (!display_id) return NULL;
     pthread_mutex_lock(&g_mu);
     vm_entry_t *e = find_display_locked(display_id);
-    if (!e) {
+    if (!e || (!e->conn && entry_no_display_locked(e))) {
         pthread_mutex_unlock(&g_mu);
         return NULL;
     }

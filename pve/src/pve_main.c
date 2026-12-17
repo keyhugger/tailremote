@@ -138,9 +138,13 @@ static int cmd_list(void) {
     printf("%-14s %-11s %-6s %s\n", "ID", "SIZE", "VIA", "NAME");
     for (int i = 0; i < n; ++i) {
         char size[32];
-        if (vms[i].size_known) snprintf(size, sizeof(size), "%ux%u", vms[i].width, vms[i].height);
+        if (vms[i].no_display) snprintf(size, sizeof(size), "no display");
+        else if (vms[i].size_known) snprintf(size, sizeof(size), "%ux%u", vms[i].width, vms[i].height);
         else snprintf(size, sizeof(size), "unreachable");
-        printf("%-14s %-11s %-6s %s\n", vms[i].id, size, vms[i].transport[0] ? vms[i].transport : "-", vms[i].name);
+        char note[80] = "";
+        if (vms[i].no_display) snprintf(note, sizeof(note), "  [%s]", vms[i].note);
+        printf("%-14s %-11s %-6s %s%s\n", vms[i].id, size,
+               vms[i].transport[0] && !vms[i].no_display ? vms[i].transport : "-", vms[i].name, note);
     }
     return 0;
 }
@@ -206,8 +210,13 @@ static int cmd_serve(const pve_opts_t *o) {
     printf("  Encoder:    %s (H.264 %s, HEVC %s)\n", probe.backend, probe.h264 ? "yes" : "no",
            probe.hevc ? "yes" : "no");
     printf("  Web assets: %s\n", cfg.web_dir);
-    printf("  VMs:        %d\n", n);
+    int streamable = 0, headless = 0;
+    for (int i = 0; i < n; ++i) vms[i].no_display ? headless++ : streamable++;
+    printf("  VMs:        %d streamable", streamable);
+    if (headless) printf(", %d without a graphical display (not listed in the viewer)", headless);
+    printf("\n");
     for (int i = 0; i < n; ++i) {
+        if (vms[i].no_display) continue;
         printf("    %-12s %ux%u  %-4s  %s\n", vms[i].id, vms[i].width, vms[i].height,
                vms[i].transport[0] ? vms[i].transport : "-", vms[i].name);
     }

@@ -10,7 +10,9 @@
 #   password-protected VNC sockets (exactly how Proxmox starts VMs). The agent attaches through
 #   QMP add_client; the viewer must decode 720x400 video and Esc must open the boot menu.
 #   A third VM also runs QEMU's D-Bus display (`-display dbus,p2p=yes`, as added with
-#   `qm set --args`): discovery must pick D-Bus for it and VNC for the others.
+#   `qm set --args`): discovery must pick D-Bus for it and VNC for the others. Two more VMs have
+#   no graphical display (`vga: serial0`, and one whose config doesn't say so): they must be
+#   reported as such quickly and kept out of the viewer.
 # Scenario B - explicit --vm: a Linux/busybox guest. Typed commands (physical-keyboard Shift
 #   events and touch-style modifier flags) must reach the guest shell, sustained motion is
 #   measured, and a VM reset must be followed through 1024x768 -> 720x400 -> 1024x768.
@@ -96,6 +98,14 @@ qemu-system-x86_64 "${qemu_common[@]}" -m 128 -boot menu=on,splash-time=60000 -n
 printf 'name: bios-test\nmemory: 128\n[snapshot]\nname: not-this-one\n' > "$RUN/conf/101.conf"
 printf 'name: second-vm\n' > "$RUN/conf/102.conf"
 printf 'name: dbus-bios\nargs: -display dbus,p2p=yes\n' > "$RUN/conf/104.conf"
+# Display-less VMs, started like qemu-server does for `vga: serial0` (no VNC server).
+for id in 105 106; do
+  qemu-system-x86_64 -nodefaults -machine pc -m 64 -vga none -display none -daemonize -name "vm$id" \
+    -chardev "socket,id=s0,path=$RUN/$id.serial0,server=on,wait=off" -serial chardev:s0 \
+    -qmp "unix:$RUN/$id.qmp,server=on,wait=off" -pidfile "$RUN/$id.pid"
+done
+printf 'name: serial-only\nvga: serial0\nserial0: socket\n' > "$RUN/conf/105.conf"
+printf 'name: undeclared-headless\n' > "$RUN/conf/106.conf"
 touch "$RUN/103.qmp"; echo 999999 > "$RUN/103.pid"   # stale: VM not running, must not be listed
 
 LDIR="$WORK/linux-guest"; mkdir -p "$LDIR"; : > "$LDIR/serial.log"
@@ -115,10 +125,15 @@ pids+=("$(cat "$CDIR/120.pid")")
 
 # ---- CLI checks ----
 sleep 2
-"$AGENT" list --run-dir "$RUN" --conf-dir "$RUN/conf" | tee "$OUT/list.txt"
+"$AGENT" list --run-dir "$RUN" --conf-dir "$RUN/conf" 2>&1 | tee "$OUT/list.txt"
 grep -q 'vm-101 .*720x400 .*vnc .*bios-test (101)' "$OUT/list.txt"
 grep -q 'vm-102 .*vnc .*second-vm (102)' "$OUT/list.txt"
 grep -q 'vm-104 .*dbus .*dbus-bios (104)' "$OUT/list.txt"
+grep -q 'vm-105 .*no display .*\[vga: serial0\]' "$OUT/list.txt"
+grep -q 'vm-106 .*no display' "$OUT/list.txt"
+! grep -q 'probe vm-10[56]' "$OUT/list.txt"
+"$AGENT" snapshot 105 "$OUT/vm105.ppm" --run-dir "$RUN" --conf-dir "$RUN/conf" > "$OUT/snap105.txt" 2>&1 && exit 1
+grep -q 'no graphical display' "$OUT/snap105.txt"
 ! grep -q 'vm-103' "$OUT/list.txt"
 "$AGENT" snapshot 101 "$OUT/vm101.ppm" --run-dir "$RUN" --conf-dir "$RUN/conf"
 
@@ -129,6 +144,12 @@ TOKEN_A=e2e-a-$RANDOM$RANDOM$RANDOM
 pids+=($!)
 sleep 2
 node "$HERE/viewer_e2e.mjs" bios "http://127.0.0.1:$PORT_A/?token=$TOKEN_A" "$OUT"
+# The viewer only lists VMs that have something to show.
+curl -s -c "$OUT/cj" -H 'Content-Type: application/json' -d "{\"token\":\"$TOKEN_A\"}" \
+  "http://127.0.0.1:$PORT_A/api/auth" -o /dev/null
+curl -s -b "$OUT/cj" "http://127.0.0.1:$PORT_A/api/status" > "$OUT/status-a.json"
+grep -q '"vm-104"' "$OUT/status-a.json"
+! grep -q '"vm-10[56]"' "$OUT/status-a.json"
 
 # ---- Scenario B: explicit --vm + Linux guest ----
 for _ in $(seq 1 60); do grep -q guest-ready "$LDIR/serial.log" && break; sleep 2; done

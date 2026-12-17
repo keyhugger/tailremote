@@ -50,9 +50,11 @@ static int64_t now_us(void) {
 int tr_capture_list_displays(tr_display_t *out, int max_out) {
     if (!out || max_out <= 0) return 0;
     tr_vm_info_t vms[64];
-    int n = tr_vm_list(vms, max_out < 64 ? max_out : 64);
-    for (int i = 0; i < n; ++i) {
-        tr_display_t *d = &out[i];
+    int n = tr_vm_list(vms, 64);
+    int count = 0;
+    for (int i = 0; i < n && count < max_out; ++i) {
+        if (vms[i].no_display) continue; /* nothing to stream: keep it out of the viewer */
+        tr_display_t *d = &out[count++];
         memset(d, 0, sizeof(*d));
         snprintf(d->id, sizeof(d->id), "%s", vms[i].id);
         snprintf(d->name, sizeof(d->name), "%s", vms[i].name);
@@ -63,12 +65,12 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
         d->refresh_hz = vms[i].resizable ? 60 : 30;
         d->resizable = vms[i].resizable;
         d->scale = 1.0f;
-        d->primary = i == 0;
+        d->primary = count == 1;
         /* Not a host-managed virtual display: the guest owns its resolution (no viewer
          * "match screen" mode changes in tier 0). */
         d->headless = false;
     }
-    return n;
+    return count;
 }
 
 int tr_capture_ensure_headless(int width, int height, int fps, float scale, char *out_name, size_t out_cap) {

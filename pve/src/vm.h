@@ -41,6 +41,8 @@ typedef struct {
     bool connected;
     bool resizable;             /* D-Bus display: guest resolution can be requested */
     char transport[8];          /* "dbus", "vnc" or "" before the first connection */
+    bool no_display;            /* nothing to stream: no graphical console (e.g. vga: serial0) */
+    char note[64];              /* why, for no_display */
 } tr_vm_info_t;
 
 typedef struct tr_vm_conn tr_vm_conn_t;

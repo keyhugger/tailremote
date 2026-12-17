@@ -1,6 +1,7 @@
 # Fork Architecture Proposal: Broker, Native Viewer, Agentless Proxmox Streaming
 
-Status: proposal / analysis (no code changes yet)
+Status: phase 1 (tier 0 agentless Proxmox streaming) implemented in [`pve/`](../../pve/README.md);
+later phases are still proposals.
 Scope: how to turn this fork of TailRemote into (a) a self-hosted, VPN-independent
 remote desktop with its own web UI + signaling broker, (b) an optional native "fat"
 viewer, and (c) agentless streaming of any Proxmox VM from the hypervisor side.
@@ -175,9 +176,10 @@ New C daemon built from the Linux host's parts, minus Wayland/Hyprland/PipeWire:
 
 - `source_qemu_dbus.c` / `source_vnc.c`, both produce `tr_frame_t`.
 - Encoder: `linux/src/encoder/` as is (VA-API on Intel/AMD iGPU, NVENC). **Add a
-  software H.264 fallback** (openh264 or x264), because many Proxmox nodes have no
-  usable GPU. Expect ~1–2 cores per 1080p60 stream. Consumer NVIDIA cards limit
-  concurrent NVENC sessions.
+  software H.264 fallback** (done: x264), because many Proxmox nodes have no usable GPU.
+  Measured in phase 1: ~0.34 cores per 1080p30 stream and ~0.13 per 1024×768 stream on
+  desktop-like content (the earlier estimate of 1–2 cores assumed 60 fps and heavy motion).
+  Consumer NVIDIA cards limit concurrent NVENC sessions.
 - Input: web sends DOM `code` → existing DOM→evdev map (`tr_input_keymap`) →
   evdev→qnum (keycodemapdb table) → `Display1.Keyboard.Press/Release`.
 - Transport: TailRTC unchanged; signaling via broker link.
@@ -235,7 +237,7 @@ native client.
 | Phase | Deliverable | Size (rough) |
 |---|---|---|
 | 0 | Fork hygiene: rename/rebrand, build flag to compile out Tailscale, allowed-CIDR in TailRTC, CI green | S |
-| 1 | **pve-agent tier 0** (VNC socket source + SW/VA-API encode + TailRTC) driven by Direct-mode signaling on a LAN. Proves agentless streaming end to end | M |
+| 1 | **pve-agent tier 0** (VNC socket source + SW/VA-API encode + TailRTC) driven by Direct-mode signaling on a LAN. Proves agentless streaming end to end. **Done**, see below | M |
 | 2 | **Broker v1**: ACME, Proxmox-realm login + `VM.Console` check, inventory UI, WS signaling, embedded TURN with peer-IP restriction; web viewer switched to broker signaling | M–L |
 | 3 | **pve-agent tier 1/2**: D-Bus display source, cursor channel, resize, clipboard, audio; DMA-BUF zero-copy with virgl/mdev | M–L |
 | 4 | Existing macOS/Windows/Linux hosts as broker-linked agents; TailRTC TURN client + trickle ICE for NATed agents | M |
@@ -243,6 +245,21 @@ native client.
 
 Phase 1 comes before the broker on purpose: it removes the biggest technical risk
 (frame acquisition + encode on a GPU-less node) with the least code.
+
+### Phase 1 outcome
+
+- `tailremote-pve` (`pve/`) reuses the Linux host's HTTP API, sessions, TailRTC and encoders
+  **unchanged**. Only the platform seams (capture, input, audio, desktop integrations, file
+  transfer) are swapped at link time. The web viewer is untouched; each VM is a "display".
+- VMs are attached via transient QMP `add_client skipauth` on Proxmox's existing VNC
+  sockets: no VM config change, no restart, no interference with Proxmox's noVNC console.
+- Verified against QEMU VMs set up like qemu-server's (not yet on a real Proxmox node):
+  pre-OS input (SeaBIOS boot menu), typed shell commands in a Linux guest, resolution changes
+  across a VM reset, ~0.6 s to first frame, ≤ 27 % of one core per 1024×768 stream in motion.
+- Learned on the way: QEMU's VNC refresh caps tier 0 near 30 fps, so the host now caps session
+  fps to the display's refresh. That keeps browser H.264 level limits from forcing a downscale.
+  File transfer is disabled on the node, since it would write onto the hypervisor's disk.
+- Next for the agent: tier 1 (D-Bus display) for 60 fps, audio, clipboard and resize.
 
 ---
 

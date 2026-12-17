@@ -43,6 +43,7 @@ typedef struct tr_session {
     char host_ip[64];
     bool direct;
     int fps;
+    int max_fps;            /* 0 = unlimited; capped to what the display refreshes at */
     uint32_t max_bitrate_bps;
     bool show_cursor;
     bool audio_enabled;

@@ -282,12 +282,15 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_display_t displays[TR_MAX_DISPLAYS];
     int dcount = tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
     bool disp_found = false;
+    int max_fps = 0;
     for (int i = 0; i < dcount; ++i) {
         if (strcmp(displays[i].id, display_id) == 0) {
             disp_found = true;
+            max_fps = tr_capture_fit_fps_cap(displays[i].refresh_hz);
             break;
         }
     }
+    if (max_fps > 0 && fps > max_fps) fps = max_fps;
     if (!disp_found) {
         release_pending_offer(host, offer_id);
         tr_json_free(body);
@@ -336,6 +339,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     snprintf(s->host_ip, sizeof(s->host_ip), "%s", host_ips[0]);
     s->direct = is_direct_req;
     s->fps = fps;
+    s->max_fps = max_fps;
     s->max_bitrate_bps = max_bps;
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;
     s->show_cursor = show_cursor;

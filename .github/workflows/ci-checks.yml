@@ -19,6 +19,7 @@ on:
       - 'tailrtc/**'
       - 'linux/**'
       - 'macos/**'
+      - 'pve/**'
       - 'shared/**'
       - '.github/workflows/ci-checks.yml'
       - '.github/workflows/release.yml'
@@ -40,6 +41,7 @@ jobs:
       tailrtc: ${{ steps.filter.outputs.tailrtc }}
       linux: ${{ steps.filter.outputs.linux }}
       macos: ${{ steps.filter.outputs.macos }}
+      pve: ${{ steps.filter.outputs.pve }}
     steps:
       - name: Checkout repository
         if: github.event_name != 'workflow_dispatch'
@@ -63,6 +65,7 @@ jobs:
               echo "tailrtc=true"
               echo "linux=true"
               echo "macos=true"
+              echo "pve=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           }
@@ -87,6 +90,7 @@ jobs:
           tailrtc=false
           linux=false
           macos=false
+          pve=false
 
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
@@ -98,6 +102,7 @@ jobs:
                 web=true
                 linux=true
                 macos=true
+                pve=true
                 ;;
               tests/*.test.mjs|tests/clipboard-harness.mjs|tests/web_smoke.py|tests/e2e/smoke/*)
                 web=true
@@ -106,13 +111,19 @@ jobs:
                 tailrtc=true
                 linux=true
                 macos=true
+                pve=true
                 ;;
               shared/*)
                 linux=true
                 macos=true
+                pve=true
                 ;;
               linux/*|tests/linux/test_tailhttp_contract.py)
                 linux=true
+                pve=true
+                ;;
+              pve/*)
+                pve=true
                 ;;
               macos/*|tests/macos/*|.github/workflows/release.yml)
                 macos=true
@@ -125,6 +136,7 @@ jobs:
             echo "tailrtc=$tailrtc"
             echo "linux=$linux"
             echo "macos=$macos"
+            echo "pve=$pve"
           } >> "$GITHUB_OUTPUT"
 
   web-checks:
@@ -210,6 +222,78 @@ jobs:
             test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser
           ctest --test-dir build-linux-asan --output-on-failure \
             -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser)$"
+
+  build-pve:
+    name: PVE Agent Build & Tests (Debian bookworm)
+    needs: changes
+    if: needs.changes.outputs.pve == 'true'
+    runs-on: ubuntu-latest
+    # Proxmox VE 8 is based on Debian 12 (bookworm).
+    container: debian:bookworm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libssl-dev libx264-dev
+
+      - name: Build and test (Release)
+        run: |
+          cmake -S pve -B build-pve -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-pve --parallel
+          ctest --test-dir build-pve --output-on-failure
+
+      - name: Build and test (Debug + ASan/UBSan)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S pve -B build-pve-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-pve-asan --parallel
+          ctest --test-dir build-pve-asan --output-on-failure
+
+  pve-e2e:
+    name: PVE Agent E2E (QEMU VMs + Chromium viewer)
+    needs: changes
+    if: needs.changes.outputs.pve == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libssl-dev libx264-dev qemu-system-x86
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium
+
+      - name: Build agent (ASan/UBSan)
+        run: |
+          cmake -S pve -B build-pve-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-pve-asan --parallel --target tailremote-pve
+
+      - name: Run end-to-end scenarios
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: pve/tests/e2e/run.sh build-pve-asan/tailremote-pve "$RUNNER_TEMP/pve-e2e"
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pve-e2e
+          path: ${{ runner.temp }}/pve-e2e/out
+          if-no-files-found: ignore
 
   macos-tests:
     name: macOS HostHTTPServerTests

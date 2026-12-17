@@ -224,7 +224,9 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         }
         int new_fps = s->fps;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
-        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) s->fps = new_fps;
+        if (fv && tr_host_parse_valid_fps(fv, &new_fps)) {
+            s->fps = (s->max_fps > 0 && new_fps > s->max_fps) ? s->max_fps : new_fps;
+        }
         if (tr_jv_bool(tr_jv_get(body, "updateBitrate"), false)) {
             uint32_t cap = s->max_bitrate_bps;
             if (tr_host_parse_bitrate_limit(body, &cap)) {

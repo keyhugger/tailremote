@@ -24,7 +24,22 @@ static bool within_budget(uint32_t w, uint32_t h, int fps, const tr_capture_limi
     return bw * bh <= budget;
 }
 
+static void test_fps_cap(void) {
+    CHECK(tr_capture_fit_fps_cap(0) == 0);    /* unknown refresh: no cap */
+    CHECK(tr_capture_fit_fps_cap(-1) == 0);
+    CHECK(tr_capture_fit_fps_cap(30) == 30);  /* QEMU VNC (~33 Hz) */
+    CHECK(tr_capture_fit_fps_cap(33) == 30);
+    CHECK(tr_capture_fit_fps_cap(50) == 60);  /* PAL TVs stay on the 60 tier */
+    CHECK(tr_capture_fit_fps_cap(59) == 60);
+    CHECK(tr_capture_fit_fps_cap(60) == 60);
+    CHECK(tr_capture_fit_fps_cap(75) == 90);
+    CHECK(tr_capture_fit_fps_cap(120) == 120);
+    CHECK(tr_capture_fit_fps_cap(144) == 120);
+    CHECK(tr_capture_fit_fps_cap(10) == 30);
+}
+
 int main(void) {
+    test_fps_cap();
     const tr_capture_limits_t h264_52 = tr_capture_fit_resolve_h264("640034");
     const tr_capture_limits_t h264_51 = tr_capture_fit_resolve_h264("640033");
     const tr_capture_limits_t h264_50 = tr_capture_fit_resolve_h264("640032");

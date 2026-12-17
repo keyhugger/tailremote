@@ -31,6 +31,19 @@ static inline bool tr_capture_fit_is_valid_hevc_level(int level) {
     }
 }
 
+/* Highest stream fps tier (30/60/90/120) a display refreshing at refresh_hz can feed, or 0 when the
+ * refresh rate is unknown. Encoding faster than the source only repeats frames, burns codec level
+ * headroom (forcing downscales) and starves CFR rate control. The 15 Hz slack keeps 50/59.94 Hz
+ * desktops on the 60 tier; only genuinely slow sources (e.g. QEMU's ~33 Hz VNC refresh) drop to 30. */
+static inline int tr_capture_fit_fps_cap(int32_t refresh_hz) {
+    if (refresh_hz <= 0) return 0;
+    static const int k_tiers[] = {120, 90, 60, 30};
+    for (size_t i = 0; i < sizeof(k_tiers) / sizeof(k_tiers[0]); ++i) {
+        if (k_tiers[i] <= refresh_hz + 15) return k_tiers[i];
+    }
+    return 30;
+}
+
 static inline int tr_capture_fit_hex_nibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');

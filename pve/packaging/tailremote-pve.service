@@ -1,0 +1,20 @@
+[Unit]
+Description=TailRemote PVE - agentless VM streaming
+Documentation=https://github.com/keyhugger/tailremote/tree/main/pve
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Root is required to reach /var/run/qemu-server/<vmid>.qmp. Set a fixed token in
+# /etc/default/tailremote-pve (TAILREMOTE_PVE_ARGS="--token <long-random-string>").
+EnvironmentFile=-/etc/default/tailremote-pve
+ExecStart=/usr/bin/tailremote-pve serve $TAILREMOTE_PVE_ARGS
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

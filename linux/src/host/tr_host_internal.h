@@ -78,6 +78,7 @@ typedef struct tr_session {
     int64_t first_video_pts_us;
     int64_t first_audio_pts_us;
     uint32_t last_pointer_seq;
+    atomic_int cursor_state; /* last TR_CURSOR_* reported by capture */
 } tr_session_t;
 
 struct tr_host {

@@ -1,7 +1,7 @@
 # Fork Architecture Proposal: Broker, Native Viewer, Agentless Proxmox Streaming
 
-Status: phase 1 (tier 0 agentless Proxmox streaming) implemented in [`pve/`](../../pve/README.md);
-later phases are still proposals.
+Status: phase 1 (agentless Proxmox streaming, tiers 0 and 1) implemented in
+[`pve/`](../../pve/README.md); tier 2 and phases 2–5 are still proposals.
 Scope: how to turn this fork of TailRemote into (a) a self-hosted, VPN-independent
 remote desktop with its own web UI + signaling broker, (b) an optional native "fat"
 viewer, and (c) agentless streaming of any Proxmox VM from the hypervisor side.
@@ -239,7 +239,7 @@ native client.
 | 0 | Fork hygiene: rename/rebrand, build flag to compile out Tailscale, allowed-CIDR in TailRTC, CI green | S |
 | 1 | **pve-agent tier 0** (VNC socket source + SW/VA-API encode + TailRTC) driven by Direct-mode signaling on a LAN. Proves agentless streaming end to end. **Done**, see below | M |
 | 2 | **Broker v1**: ACME, Proxmox-realm login + `VM.Console` check, inventory UI, WS signaling, embedded TURN with peer-IP restriction; web viewer switched to broker signaling | M–L |
-| 3 | **pve-agent tier 1/2**: D-Bus display source, cursor channel, resize, clipboard, audio; DMA-BUF zero-copy with virgl/mdev | M–L |
+| 3 | **pve-agent tier 1/2**: D-Bus display source, cursor channel, resize (**done**, see below), clipboard, audio; DMA-BUF zero-copy with virgl/mdev | M–L |
 | 4 | Existing macOS/Windows/Linux hosts as broker-linked agents; TailRTC TURN client + trickle ICE for NATed agents | M |
 | 5 | Native viewer (libdatachannel + FFmpeg + SDL3) with keyboard grab, relative mouse, USB redirection, multi-head | L |
 
@@ -260,6 +260,22 @@ Phase 1 comes before the broker on purpose: it removes the biggest technical ris
   fps to the display's refresh. That keeps browser H.264 level limits from forcing a downscale.
   File transfer is disabled on the node, since it would write onto the hypervisor's disk.
 - Next for the agent: tier 1 (D-Bus display) for 60 fps, audio, clipboard and resize.
+
+### Tier 1 outcome
+
+- `pve/src/qdbus.c` implements the D-Bus display client. QEMU is the D-Bus server on both
+  sockets (verified in QEMU's `ui/dbus-console.c`), and the agent registers its Listener before
+  message processing starts. Each VM picks its transport automatically: D-Bus when QEMU reports
+  the display, VNC otherwise.
+- Measured on one VM with a 60 Hz guest animation: **D-Bus 59 fps vs VNC 30 fps** delivered
+  to the browser. QEMU itself delivered exactly 60 updates/s over D-Bus.
+- The measurement exposed a pacing bug in the agent that also capped VNC at ~22 fps; both are
+  now at their source rate.
+- Guest resize works through the viewer's existing **Match size** flow (`Console.SetUIInfo`,
+  virtio-gpu), via a new optional `resizable` display seam in the host.
+- The guest hardware cursor is composited, and the viewer is told to hide its local pointer.
+- Open: QEMU ≥ 9 shared-memory scanouts are covered only by a fake-QEMU test; audio,
+  clipboard and DMA-BUF (tier 2) are not done yet.
 
 ---
 

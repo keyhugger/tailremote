@@ -20,6 +20,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINAR
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 pkg_check_modules(X264 IMPORTED_TARGET x264)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 
 if(NOT DEFINED TAILREMOTE_VERSION)
   set(TAILREMOTE_VERSION "0.1.0")
@@ -84,6 +85,7 @@ endif()
 set(PVE_CORE_SOURCES
   src/rfb.c
   src/qmp.c
+  src/qdbus.c
   src/vm.c
   src/keymap.c
 )
@@ -98,7 +100,7 @@ add_library(pve_core STATIC ${PVE_CORE_SOURCES})
 target_include_directories(pve_core PUBLIC src)
 target_compile_definitions(pve_core PRIVATE _GNU_SOURCE)
 target_compile_options(pve_core PRIVATE ${TR_WARN})
-target_link_libraries(pve_core PUBLIC OpenSSL::Crypto pthread)
+target_link_libraries(pve_core PUBLIC OpenSSL::Crypto PkgConfig::GIO pthread)
 
 add_executable(tailremote-pve ${TR_REUSED_SOURCES} ${PVE_SEAM_SOURCES} src/pve_main.c)
 target_include_directories(tailremote-pve PRIVATE
@@ -137,6 +139,12 @@ if(BUILD_TESTING)
   target_compile_definitions(test_pve_rfb PRIVATE _GNU_SOURCE)
   target_compile_options(test_pve_rfb PRIVATE ${TR_WARN})
   add_test(NAME pve_rfb COMMAND test_pve_rfb)
+
+  add_executable(test_pve_qdbus tests/test_qdbus.c)
+  target_link_libraries(test_pve_qdbus PRIVATE pve_core)
+  target_compile_definitions(test_pve_qdbus PRIVATE _GNU_SOURCE)
+  target_compile_options(test_pve_qdbus PRIVATE ${TR_WARN})
+  add_test(NAME pve_qdbus COMMAND test_pve_qdbus)
 
   if(X264_FOUND)
     add_executable(test_pve_x264 tests/test_x264.c ${TR_LINUX_DIR}/src/encoder/tr_encoder_x264.c)

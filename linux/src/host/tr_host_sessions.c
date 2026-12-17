@@ -326,6 +326,49 @@ static void compute_virtual_pixels(int logical_w, int logical_h, bool hidpi,
     *scale_out = (float)scale_int;
 }
 
+/* Mode change for a non-virtual display whose source can resize (e.g. a VM guest). The guest
+ * gets the viewer's logical size: 1:1 CSS pixels keep text readable and encode cost bounded.
+ * Returns false when the display is not such a display (caller continues as before). */
+static bool handle_resizable_display_mode(tailhttp_conn_t *conn, const tailhttp_req_t *req, const char *id) {
+    tr_display_t displays[TR_MAX_DISPLAYS];
+    int n = tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
+    tr_display_t *d = NULL;
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(displays[i].id, id) == 0) {
+            d = &displays[i];
+            break;
+        }
+    }
+    if (!d || d->headless || !d->resizable) return false;
+
+    tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+    int w = (int)tr_jv_i64(tr_jv_get(body, "width"), 1920);
+    int h = (int)tr_jv_i64(tr_jv_get(body, "height"), 1080);
+    tr_json_free(body);
+    if (w < 640 || w > 7680 || h < 480 || h > 4320) {
+        tailhttp_send_error(conn, 400, "Invalid display dimensions", NULL, false);
+        return true;
+    }
+    w &= ~1;
+    h &= ~1;
+    if (tr_capture_set_display_size(id, w, h) != 0) {
+        tailhttp_send_error(conn, 422, "Could not apply display mode.", NULL, false);
+        return true;
+    }
+    /* The guest switches asynchronously; answer with the requested geometry. */
+    d->width = w;
+    d->height = h;
+    d->scale = 1.0f;
+    tr_jb_t jb;
+    tr_jb_init(&jb, 256);
+    tr_host_write_display_json(&jb, d);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    tailhttp_send_json(conn, 200, json, jlen, NULL);
+    free(json);
+    return true;
+}
+
 static bool is_virtual_display_id(tr_host_t *host, const char *id) {
     if (!id || !id[0]) return false;
     if (strcmp(id, "virtual") == 0 || strcmp(id, "TAILREMOTE") == 0) return true;
@@ -460,6 +503,7 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             if (id_len >= sizeof(disp_id)) id_len = sizeof(disp_id) - 1;
             memcpy(disp_id, rest, id_len);
             disp_id[id_len] = '\0';
+            if (handle_resizable_display_mode(conn, req, disp_id)) return;
             if (!is_virtual_display_id(host, disp_id)) {
                 tailhttp_send_error(conn, 422, "Display mode changes are only supported on virtual displays.", NULL, false);
                 return;

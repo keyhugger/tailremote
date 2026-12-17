@@ -19,7 +19,15 @@ typedef struct {
     float scale;
     bool primary;
     bool headless;
+    bool resizable;         /* not virtual, but its resolution can be changed on request (e.g. a VM) */
 } tr_display_t;
+
+/* Where the pointer image is, for frames whose source can tell (tr_frame_t.cursor_state). */
+enum {
+    TR_CURSOR_UNREPORTED = 0, /* source does not say: viewer keeps its default */
+    TR_CURSOR_NOT_IN_FRAME = 1,
+    TR_CURSOR_IN_FRAME = 2,   /* pointer is drawn into the picture: viewer hides its own */
+};
 
 typedef struct {
     uint32_t width;
@@ -35,6 +43,7 @@ typedef struct {
     bool is_dmabuf;
     bool is_settle;         /* true for post-stop static refinement frames */
     bool y_invert;
+    uint8_t cursor_state;   /* TR_CURSOR_* */
 } tr_frame_t;
 
 typedef void (*tr_frame_cb)(const tr_frame_t *frame, void *userdata);
@@ -50,6 +59,10 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 
 /* Remove a previously created headless Hyprland output. Returns 0 on success. */
 int tr_capture_remove_headless(const char *name);
+
+/* Ask a resizable display (tr_display_t.resizable) to switch to width x height pixels.
+ * Returns 0 if the request was issued, -1 if unsupported. */
+int tr_capture_set_display_size(const char *display_id, int width, int height);
 
 /* Create a Wayland capture session targeting display_id (NULL/"" = primary or first output). */
 tr_capture_t *tr_capture_create(const char *display_id, int target_fps,

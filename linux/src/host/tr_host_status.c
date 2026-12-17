@@ -25,7 +25,9 @@ void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d) {
     tr_jb_kv_int(jb, "refreshRate", d->refresh_hz > 0 ? d->refresh_hz : 60);
     tr_jb_kv_bool(jb, "primary", d->primary);
     tr_jb_kv_bool(jb, "isVirtual", d->headless);
-    if (!d->headless) {
+    /* An empty mode list tells the viewer the size is fixed; resizable displays omit it so the
+     * viewer offers "Match size", which arrives at /api/displays/{id}/mode. */
+    if (!d->headless && !d->resizable) {
         tr_jb_kv_arr_begin(jb, "modes");
         tr_jb_arr_end(jb);
     }

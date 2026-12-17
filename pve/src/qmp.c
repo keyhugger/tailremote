@@ -59,7 +59,8 @@ static int read_line(qmp_conn_t *c, char *out, size_t cap) {
     }
 }
 
-/* Wait for the command reply, skipping asynchronous {"event": ...} lines. */
+/* Wait for the command reply, skipping asynchronous {"event": ...} lines.
+ * Returns 0 on success, -1 on transport failure, -3 on a QMP error reply. */
 static int read_reply(qmp_conn_t *c, char *err, size_t err_cap, const char *what) {
     char line[8192];
     for (;;) {
@@ -73,7 +74,7 @@ static int read_reply(qmp_conn_t *c, char *err, size_t err_cap, const char *what
         if (strstr(line, "\"error\"")) {
             const char *d = strstr(line, "\"desc\"");
             snprintf(err, err_cap, "QMP %s failed: %.200s", what, d ? d : line);
-            return -1;
+            return -3;
         }
     }
 }
@@ -105,7 +106,13 @@ static int send_str(int fd, const char *s, int pass_fd) {
 }
 
 int tr_qmp_vnc_add_client(const char *qmp_path, int timeout_ms, char *err, size_t err_cap) {
+    return tr_qmp_add_client(qmp_path, "vnc", timeout_ms, err, err_cap, NULL);
+}
+
+int tr_qmp_add_client(const char *qmp_path, const char *protocol, int timeout_ms, char *err, size_t err_cap,
+                      bool *no_such_display) {
     char dummy[8];
+    if (no_such_display) *no_such_display = false;
     if (!err) {
         err = dummy;
         err_cap = sizeof(dummy);
@@ -157,10 +164,16 @@ int tr_qmp_vnc_add_client(const char *qmp_path, int timeout_ms, char *err, size_
         read_reply(&c, err, err_cap, "getfd") != 0) {
         goto fail;
     }
-    if (send_str(c.fd,
-                 "{\"execute\":\"add_client\",\"arguments\":{\"protocol\":\"vnc\","
-                 "\"fdname\":\"tailremote-pve\",\"skipauth\":true}}\n", -1) != 0 ||
-        read_reply(&c, err, err_cap, "add_client") != 0) {
+    char cmd[256];
+    const bool auth_proto = strcmp(protocol, "vnc") == 0 || strcmp(protocol, "spice") == 0;
+    snprintf(cmd, sizeof(cmd),
+             "{\"execute\":\"add_client\",\"arguments\":{\"protocol\":\"%s\","
+             "\"fdname\":\"tailremote-pve\"%s}}\n", protocol, auth_proto ? ",\"skipauth\":true" : "");
+    if (send_str(c.fd, cmd, -1) != 0) goto fail;
+    int arc = read_reply(&c, err, err_cap, "add_client");
+    if (arc != 0) {
+        /* QEMU answers e.g. "protocol '@dbus-display' is invalid" when that display is absent. */
+        if (arc == -3 && no_such_display) *no_such_display = true;
         goto fail;
     }
     close(sv[1]);

@@ -278,3 +278,10 @@ void tr_capture_sync_cursor_hide(tr_capture_t *cap) {
     }
     pthread_mutex_unlock(&g_cursor_hide_mu);
 }
+
+int tr_capture_set_display_size(const char *display_id, int width, int height) {
+    (void)display_id;
+    (void)width;
+    (void)height;
+    return -1; /* Hyprland outputs are resized through the headless virtual display path */
+}

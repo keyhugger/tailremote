@@ -58,7 +58,10 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
         snprintf(d->name, sizeof(d->name), "%s", vms[i].name);
         d->width = (int32_t)(vms[i].size_known ? vms[i].width : DEFAULT_W);
         d->height = (int32_t)(vms[i].size_known ? vms[i].height : DEFAULT_H);
-        d->refresh_hz = 30; /* QEMU's VNC refresh timer runs at ~33 Hz */
+        /* VNC: QEMU's refresh timer runs at ~33 Hz. D-Bus pushes frames as the guest flushes
+         * them (virtio-gpu); std-VGA dirty tracking still polls at ~33 Hz. */
+        d->refresh_hz = vms[i].resizable ? 60 : 30;
+        d->resizable = vms[i].resizable;
         d->scale = 1.0f;
         d->primary = i == 0;
         /* Not a host-managed virtual display: the guest owns its resolution (no viewer
@@ -79,9 +82,24 @@ int tr_capture_remove_headless(const char *name) {
     return -1;
 }
 
+int tr_capture_set_display_size(const char *display_id, int width, int height) {
+    if (!display_id || width <= 0 || height <= 0) return -1;
+    tr_vm_conn_t *conn = tr_vm_acquire(display_id);
+    if (!conn) return -1;
+    /* A freshly acquired connection may still be attaching; give it a moment. */
+    int rc = -1;
+    for (int i = 0; i < 40 && rc != 0; ++i) {
+        rc = tr_vm_request_size(conn, (uint32_t)width, (uint32_t)height);
+        if (rc != 0) usleep(50000);
+    }
+    tr_vm_release(conn);
+    return rc;
+}
+
 static void deliver(tr_capture_t *cap) {
     uint32_t w = 0, h = 0;
-    if (tr_vm_copy_frame(cap->conn, &cap->buf, &cap->cap, &w, &h) == 0 || w == 0 || h == 0) return;
+    bool cursor_drawn = false;
+    if (tr_vm_copy_frame(cap->conn, &cap->buf, &cap->cap, &w, &h, &cursor_drawn) == 0 || w == 0 || h == 0) return;
     tr_frame_t f;
     memset(&f, 0, sizeof(f));
     f.width = w;
@@ -92,6 +110,7 @@ static void deliver(tr_capture_t *cap) {
     f.shm_data = cap->buf;
     f.shm_size = (size_t)w * h * 4u;
     f.pts_us = now_us();
+    f.cursor_state = cursor_drawn ? TR_CURSOR_IN_FRAME : TR_CURSOR_NOT_IN_FRAME;
     cap->on_frame(&f, cap->userdata);
 }
 
@@ -121,9 +140,11 @@ static void *pacer_main(void *arg) {
                 seq = tr_vm_wait_update(cap->conn, seq, 0); /* pick up the latest seq, no wait */
             }
         }
+        /* Pace from the start of each delivery: stamping after it would add the copy + encode
+         * time to every frame period (16.7 ms + ~7 ms capped 60 fps sessions at ~42 fps). */
+        last_us = now_us();
         deliver(cap);
         delivered_seq = seq;
-        last_us = now_us();
     }
     return NULL;
 }

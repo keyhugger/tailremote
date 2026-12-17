@@ -9,9 +9,14 @@
 # Scenario A - Proxmox discovery: two SeaBIOS VMs in a fake /var/run/qemu-server layout with
 #   password-protected VNC sockets (exactly how Proxmox starts VMs). The agent attaches through
 #   QMP add_client; the viewer must decode 720x400 video and Esc must open the boot menu.
+#   A third VM also runs QEMU's D-Bus display (`-display dbus,p2p=yes`, as added with
+#   `qm set --args`): discovery must pick D-Bus for it and VNC for the others.
 # Scenario B - explicit --vm: a Linux/busybox guest. Typed commands (physical-keyboard Shift
 #   events and touch-style modifier flags) must reach the guest shell, sustained motion is
 #   measured, and a VM reset must be followed through 1024x768 -> 720x400 -> 1024x768.
+# Scenario C - tier 1: the Linux guest on virtio-gpu with the D-Bus display. Typing must work
+#   through QEMU's Keyboard interface, a 60 Hz guest animation must reach the browser at
+#   >= MIN_FPS_DBUS, and a resize request must change the guest resolution and the stream.
 set -euo pipefail
 
 AGENT=$(realpath "${1:?usage: run.sh <tailremote-pve> [work-dir]}")
@@ -23,6 +28,8 @@ GUEST="$WORK/guest"
 OUT="$WORK/out"
 PORT_A=${PORT_A:-17444}
 PORT_B=${PORT_B:-17445}
+PORT_C=${PORT_C:-17446}
+MIN_FPS_DBUS=${MIN_FPS_DBUS:-40}
 mkdir -p "$RUN/conf" "$GUEST" "$OUT"
 
 pids=()
@@ -57,6 +64,25 @@ EOF
   python3 "$HERE/mkcpio.py" "$I" "$GUEST/initramfs.gz"
 fi
 
+# Tier 1 guest: same kernel + virtio-gpu modules + a 60 Hz DRM animator.
+if [ ! -f "$GUEST/initramfs-vgpu.gz" ]; then
+  KVER=$(basename "$KERNEL" | sed 's/^vmlinuz-//')
+  MODDIR="$GUEST/modules"
+  if [ ! -d "$MODDIR/root" ]; then
+    mkdir -p "$MODDIR"
+    (cd "$MODDIR" && apt-get download "linux-modules-$KVER" >/dev/null)
+    dpkg-deb -x "$MODDIR"/linux-modules-*.deb "$MODDIR/root"
+  fi
+  V="$GUEST/initramfs-vgpu"
+  rm -rf "$V"; cp -r "$GUEST/initramfs" "$V"; mkdir -p "$V/lib/modules"
+  for m in virtio_dma_buf virtio-gpu; do
+    zstd -qdc "$(find "$MODDIR/root" -name "$m.ko.zst" | head -1)" > "$V/lib/modules/$m.ko"
+  done
+  gcc -static -O2 "$HERE/guest/fbanim.c" -o "$V/bin/fbanim"
+  sed -i 's|mount -t devtmpfs dev /dev$|&\ninsmod /lib/modules/virtio_dma_buf.ko; insmod /lib/modules/virtio-gpu.ko\nfor i in 1 2 3 4 5 6 7 8 9 10; do [ -e /sys/class/graphics/fb0 ] \&\& break; sleep 0.5; done|' "$V/init"
+  python3 "$HERE/mkcpio.py" "$V" "$GUEST/initramfs-vgpu.gz"
+fi
+
 # ---- VMs, started the way Proxmox starts them (VNC on a password-protected unix socket) ----
 rm -f "$RUN"/*.vnc "$RUN"/*.qmp "$RUN"/*.pid "$RUN"/serial-*.log
 qemu_common=(-nodefaults -machine pc -vga std -device qemu-xhci -device usb-tablet -daemonize)
@@ -64,8 +90,12 @@ for id in 101 102; do
   qemu-system-x86_64 "${qemu_common[@]}" -m 128 -boot menu=on,splash-time=60000 -name "vm$id" \
     -vnc "unix:$RUN/$id.vnc,password=on" -qmp "unix:$RUN/$id.qmp,server=on,wait=off" -pidfile "$RUN/$id.pid"
 done
+qemu-system-x86_64 "${qemu_common[@]}" -m 128 -boot menu=on,splash-time=60000 -name vm104 \
+  -vnc "unix:$RUN/104.vnc,password=on" -qmp "unix:$RUN/104.qmp,server=on,wait=off" -pidfile "$RUN/104.pid" \
+  -display dbus,p2p=yes
 printf 'name: bios-test\nmemory: 128\n[snapshot]\nname: not-this-one\n' > "$RUN/conf/101.conf"
 printf 'name: second-vm\n' > "$RUN/conf/102.conf"
+printf 'name: dbus-bios\nargs: -display dbus,p2p=yes\n' > "$RUN/conf/104.conf"
 touch "$RUN/103.qmp"; echo 999999 > "$RUN/103.pid"   # stale: VM not running, must not be listed
 
 LDIR="$WORK/linux-guest"; mkdir -p "$LDIR"; : > "$LDIR/serial.log"
@@ -75,11 +105,20 @@ qemu-system-x86_64 "${qemu_common[@]}" -cpu max -smp 2 -m 384 -name linux-guest 
   -qmp "unix:$LDIR/110.qmp,server=on,wait=off" -pidfile "$LDIR/110.pid"
 pids+=("$(cat "$LDIR/110.pid")")
 
+CDIR="$WORK/vgpu-guest"; mkdir -p "$CDIR"; : > "$CDIR/serial.log"
+qemu-system-x86_64 -nodefaults -machine pc -vga none -device virtio-vga -device qemu-xhci -device usb-tablet \
+  -daemonize -cpu max -smp 2 -m 512 -name vgpu-guest \
+  -kernel "$KERNEL" -initrd "$GUEST/initramfs-vgpu.gz" -append "console=ttyS0 quiet" \
+  -serial "file:$CDIR/serial.log" -vnc "unix:$CDIR/120.vnc,password=on" \
+  -qmp "unix:$CDIR/120.qmp,server=on,wait=off" -pidfile "$CDIR/120.pid" -display dbus,p2p=yes
+pids+=("$(cat "$CDIR/120.pid")")
+
 # ---- CLI checks ----
 sleep 2
 "$AGENT" list --run-dir "$RUN" --conf-dir "$RUN/conf" | tee "$OUT/list.txt"
-grep -q 'vm-101 .*720x400 .*bios-test (101)' "$OUT/list.txt"
-grep -q 'vm-102 .*second-vm (102)' "$OUT/list.txt"
+grep -q 'vm-101 .*720x400 .*vnc .*bios-test (101)' "$OUT/list.txt"
+grep -q 'vm-102 .*vnc .*second-vm (102)' "$OUT/list.txt"
+grep -q 'vm-104 .*dbus .*dbus-bios (104)' "$OUT/list.txt"
 ! grep -q 'vm-103' "$OUT/list.txt"
 "$AGENT" snapshot 101 "$OUT/vm101.ppm" --run-dir "$RUN" --conf-dir "$RUN/conf"
 
@@ -101,6 +140,18 @@ pids+=($!)
 sleep 2
 node "$HERE/viewer_e2e.mjs" linux "http://127.0.0.1:$PORT_B/?token=$TOKEN_B" "$OUT" \
   --serial "$LDIR/serial.log" --qmp "$LDIR/110.qmp"
+
+# ---- Scenario C: tier 1, D-Bus display + virtio-gpu ----
+for _ in $(seq 1 60); do grep -q guest-ready "$CDIR/serial.log" && break; sleep 2; done
+grep -q guest-ready "$CDIR/serial.log" || { echo "[e2e] virtio-gpu guest did not boot"; exit 1; }
+TOKEN_C=e2e-c-$RANDOM$RANDOM$RANDOM
+"$AGENT" serve --port "$PORT_C" --token "$TOKEN_C" --web-dir "$REPO/web" --no-proxmox \
+  --vm "id=120,name=vgpu-guest,qmp=$CDIR/120.qmp,dbus=on" > "$OUT/agent-c.log" 2>&1 &
+pids+=($!)
+sleep 2
+node "$HERE/viewer_e2e.mjs" linux "http://127.0.0.1:$PORT_C/?token=$TOKEN_C" "$OUT/tier1" \
+  --serial "$CDIR/serial.log" --expect any --anim 8 --min-fps "$MIN_FPS_DBUS" --resize 1000x600
+grep -q 'connected via QEMU D-Bus display' "$OUT/agent-c.log"
 
 if grep -qE 'ERROR: AddressSanitizer|runtime error:' "$OUT"/agent-*.log; then
   echo "[e2e] sanitizer reports in agent logs"; exit 1

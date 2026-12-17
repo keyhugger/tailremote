@@ -10,7 +10,6 @@
 #endif
 
 #include "host/tr_host.h"
-#include "rfb.h"
 #include "tr_encoder.h"
 #include "vm.h"
 
@@ -73,7 +72,9 @@ static void print_help(void) {
         "  --vm <SPEC>         Add a VM explicitly (repeatable), e.g.\n"
         "                        id=win11,name=Windows 11,qmp=/run/vm/win11.qmp\n"
         "                        id=lab,vnc=unix:/run/vm/lab.vnc\n"
-        "                        id=old,vnc=10.0.0.5:5901,password=secret\n\n"
+        "                        id=old,vnc=10.0.0.5:5901,password=secret\n"
+        "                      dbus=auto|on|off selects QEMU's D-Bus display (default auto:\n"
+        "                      used when the VM runs with -display dbus,p2p=yes, else VNC)\n\n"
         "Media is WebRTC (UDP). Allow tcp/<port> and UDP from viewers to this node.\n",
         TAILREMOTE_VERSION, DEFAULT_PORT);
 }
@@ -134,12 +135,12 @@ static int cmd_list(void) {
         printf("No VMs found. On Proxmox run as root; elsewhere pass --vm.\n");
         return 1;
     }
-    printf("%-14s %-11s %s\n", "ID", "SIZE", "NAME");
+    printf("%-14s %-11s %-6s %s\n", "ID", "SIZE", "VIA", "NAME");
     for (int i = 0; i < n; ++i) {
         char size[32];
         if (vms[i].size_known) snprintf(size, sizeof(size), "%ux%u", vms[i].width, vms[i].height);
         else snprintf(size, sizeof(size), "unreachable");
-        printf("%-14s %-11s %s\n", vms[i].id, size, vms[i].name);
+        printf("%-14s %-11s %-6s %s\n", vms[i].id, size, vms[i].transport[0] ? vms[i].transport : "-", vms[i].name);
     }
     return 0;
 }
@@ -148,41 +149,29 @@ static int cmd_snapshot(const char *id, const char *out_path) {
     char display_id[80];
     if (strncmp(id, TR_VM_ID_PREFIX, strlen(TR_VM_ID_PREFIX)) == 0) snprintf(display_id, sizeof(display_id), "%s", id);
     else snprintf(display_id, sizeof(display_id), TR_VM_ID_PREFIX "%s", id);
-    char err[256];
-    tr_rfb_t *r = tr_vm_open_rfb(display_id, err, sizeof(err));
-    if (!r) {
-        fprintf(stderr, "%s: %s\n", display_id, err);
-        return 1;
-    }
-    if (tr_rfb_start(r, NULL, NULL) != 0) {
-        tr_rfb_destroy(r);
-        return 1;
-    }
-    for (int i = 0; i < 60 && tr_rfb_seq(r) == 0 && tr_rfb_alive(r); ++i) usleep(50000);
+    char err[256], transport[160];
     uint8_t *buf = NULL;
     size_t cap = 0;
     uint32_t w = 0, h = 0;
-    uint64_t seq = tr_rfb_copy_frame(r, &buf, &cap, &w, &h);
+    if (tr_vm_snapshot(display_id, &buf, &cap, &w, &h, transport, sizeof(transport), err, sizeof(err)) != 0) {
+        fprintf(stderr, "%s: %s\n", display_id, err);
+        free(buf);
+        return 1;
+    }
     int rc = 1;
-    if (seq > 0) {
-        FILE *f = fopen(out_path, "wb");
-        if (f) {
-            fprintf(f, "P6\n%u %u\n255\n", w, h);
-            for (size_t i = 0; i < (size_t)w * h; ++i) {
-                uint8_t px[3] = { buf[i * 4 + 2], buf[i * 4 + 1], buf[i * 4] };
-                fwrite(px, 1, 3, f);
-            }
-            rc = fclose(f) == 0 ? 0 : 1;
-            printf("%s: %ux%u \"%s\" -> %s (QEMU key extension: %s)\n", display_id, w, h, tr_rfb_name(r),
-                   out_path, tr_rfb_has_ext_key(r) ? "yes" : "no");
-        } else {
-            perror(out_path);
+    FILE *f = fopen(out_path, "wb");
+    if (f) {
+        fprintf(f, "P6\n%u %u\n255\n", w, h);
+        for (size_t i = 0; i < (size_t)w * h; ++i) {
+            uint8_t px[3] = { buf[i * 4 + 2], buf[i * 4 + 1], buf[i * 4] };
+            fwrite(px, 1, 3, f);
         }
+        rc = fclose(f) == 0 ? 0 : 1;
+        printf("%s: %ux%u via %s -> %s\n", display_id, w, h, transport, out_path);
     } else {
-        fprintf(stderr, "%s: no frame received\n", display_id);
+        perror(out_path);
     }
     free(buf);
-    tr_rfb_destroy(r);
     return rc;
 }
 
@@ -219,7 +208,8 @@ static int cmd_serve(const pve_opts_t *o) {
     printf("  Web assets: %s\n", cfg.web_dir);
     printf("  VMs:        %d\n", n);
     for (int i = 0; i < n; ++i) {
-        printf("    %-12s %ux%u  %s\n", vms[i].id, vms[i].width, vms[i].height, vms[i].name);
+        printf("    %-12s %ux%u  %-4s  %s\n", vms[i].id, vms[i].width, vms[i].height,
+               vms[i].transport[0] ? vms[i].transport : "-", vms[i].name);
     }
     if (strcmp(probe.backend, "none") == 0) {
         printf("  WARNING: no video encoder available (install libx264 or a VA-API/NVENC driver)\n");

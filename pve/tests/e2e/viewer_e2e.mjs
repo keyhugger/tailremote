@@ -7,6 +7,14 @@
 //                             exact text arrived (keymap + Shift handling);
 //            --qmp <socket>   resets the VM mid-session and checks the viewer follows the
 //                             resolution change (1024x768 -> 720x400 BIOS -> back).
+//            --expect <WxH|any>  initial guest size (default 1024x768).
+//            --anim <seconds> runs the guest's DRM animator (fbanim, 60 Hz with dirty-rect
+//                             flushes) and reports guest, agent and browser frame rates;
+//            --min-fps <n>    fails when the browser presented fewer than n fps during it.
+//            --resize <WxH>   asks the host to resize the guest (what the viewer's "Match size"
+//                             does; needs the D-Bus display + virtio-gpu) and checks the stream
+//                             follows. The aspect ratio is compared: headless Chromium only
+//                             offers Baseline H.264, so large sizes are legitimately downscaled.
 //          Also measures presented fps in the browser while the guest scrolls text.
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -179,7 +187,8 @@ try {
     if (changed < 3) fail('keyboard input did not change the guest screen');
     await page.screenshot({ path: `${outDir}/bios-after-esc.png` });
   } else if (scenario === 'linux') {
-    if (before.w !== 1024 || before.h !== 768) fail(`expected 1024x768, got ${before.w}x${before.h}`);
+    const expect = opt('--expect') || '1024x768';
+    if (expect !== 'any' && `${before.w}x${before.h}` !== expect) fail(`expected ${expect}, got ${before.w}x${before.h}`);
     const serial = opt('--serial');
     if (serial) {
       // Shifted symbols ($ ( * ) > ") exercise modifier handling; the guest computes the numbers.
@@ -213,6 +222,59 @@ try {
       `(${s1.encoder}, ${s1.width}x${s1.height}, session fps=${s1.fps}, capture=${s1.capture})`);
     if (presented < 25) fail('too few frames presented during motion');
     await page.screenshot({ path: `${outDir}/linux-scrolling.png` });
+
+    const anim = Number(opt('--anim') || 0);
+    if (anim > 0 && serial) {
+      await page.keyboard.press('Control+C');
+      const before = readFileSync(serial, 'utf8').length;
+      await typeWithShiftKey(page, `fbanim ${anim} 60 > /dev/ttyS0`);
+      await page.keyboard.press('Enter');
+      await sleep(1000);
+      const a0 = await sessionStats(page);
+      const tA = Date.now();
+      const windowMs = Math.max(1000, (anim - 2) * 1000);
+      const presented = await page.evaluate(countPresented, windowMs);
+      const a1 = await sessionStats(page);
+      const secs = (Date.now() - tA) / 1000;
+      let guestLine = '';
+      for (let i = 0; i < 40 && !guestLine; i++) {
+        const m = /fbanim: .*/.exec(readFileSync(serial, 'utf8').slice(before));
+        if (m) guestLine = m[0];
+        else await sleep(250);
+      }
+      const enc = ((a1.framesEncoded || 0) - (a0.framesEncoded || 0)) / secs;
+      console.log(`animation: guest "${guestLine || 'no report'}"; agent encoded ${enc.toFixed(1)} fps; ` +
+        `browser presented ${(presented / (windowMs / 1000)).toFixed(1)} fps (session fps=${a1.fps})`);
+      if (!guestLine) fail('guest animator did not report');
+      const minFps = Number(opt('--min-fps') || 0);
+      if (minFps && presented / (windowMs / 1000) < minFps) fail(`animation below ${minFps} fps in the browser`);
+      await page.screenshot({ path: `${outDir}/linux-anim.png` });
+    }
+
+    const resize = opt('--resize');
+    if (resize) {
+      await page.keyboard.press('Control+C');
+      const [rw, rh] = resize.split('x').map(Number);
+      const id = (await page.evaluate(async () => (await fetch('/api/status')).json())).displays[0].id;
+      const res = await page.evaluate(async ([id, w, h]) => {
+        const r = await fetch('/api/displays/' + encodeURIComponent(id) + '/mode', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ width: w, height: h, hiDPI: false }) });
+        return { status: r.status, body: await r.json() };
+      }, [id, rw, rh]);
+      if (res.status !== 200) fail(`resize request failed: ${res.status} ${JSON.stringify(res.body)}`);
+      const want = rw / rh;
+      await waitVideo(page, (want) => {
+        const v = document.querySelector('video');
+        return v.videoWidth > 0 && Math.abs(v.videoWidth / v.videoHeight - want) < 0.02;
+      }, 20000).catch(() => {});
+      const v = await page.evaluate(sampleVideo);
+      const ok = Math.abs(v.w / v.h - want) < 0.02;
+      console.log(`resize to ${resize}: stream now ${v.w}x${v.h} (aspect ${(v.w / v.h).toFixed(3)} vs ${want.toFixed(3)}) ${ok ? 'ok' : 'NOT FOLLOWED'}`);
+      if (!ok) fail('stream did not follow the guest resize');
+      await sleep(1500);
+      await page.screenshot({ path: `${outDir}/linux-resized.png` });
+    }
 
     const qmpSock = opt('--qmp');
     if (qmpSock) {

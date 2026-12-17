@@ -7,8 +7,10 @@
  *     (names from /etc/pve/qemu-server/<vmid>.conf), attached via QMP add_client (no password);
  *   - explicit --vm specs for plain QEMU/libvirt or testing.
  *
- * One live RFB connection per VM is shared (refcounted) by every capture and input user of
- * that VM and reconnected automatically while in use (guest reboot, QEMU restart).
+ * Each VM is reached through QEMU's D-Bus display when the VM has one (`-display dbus,p2p=yes`,
+ * tier 1: pushed frames, guest cursor, resize) and through its VNC server otherwise (tier 0).
+ * One live connection per VM is shared (refcounted) by every capture and input user of that VM
+ * and reconnected automatically while in use (guest reboot, QEMU restart).
  */
 #pragma once
 
@@ -37,6 +39,8 @@ typedef struct {
     uint32_t height;
     bool size_known;
     bool connected;
+    bool resizable;             /* D-Bus display: guest resolution can be requested */
+    char transport[8];          /* "dbus", "vnc" or "" before the first connection */
 } tr_vm_info_t;
 
 typedef struct tr_vm_conn tr_vm_conn_t;
@@ -48,10 +52,11 @@ void tr_vm_shutdown(void);
  * Add a VM from a spec string, comma-separated key=value:
  *   id=<id>           required; display id becomes "vm-<id>"
  *   name=<label>      optional display name
- *   qmp=<path>        attach via QMP add_client (skipauth)  -- preferred
- *   vnc=unix:<path>   connect to a VNC unix socket directly
+ *   qmp=<path>        QMP socket: D-Bus display and/or VNC via add_client (no password)
+ *   vnc=unix:<path>   connect to a VNC unix socket directly (preferred over qmp= for VNC)
  *   vnc=<host>:<port> connect to a VNC TCP endpoint directly
  *   password=<pw>     VNC password for direct connections
+ *   dbus=auto|on|off  use QEMU's D-Bus display: auto (default) falls back to VNC
  * Returns 0 or -1 (err filled).
  */
 int tr_vm_add_spec(const char *spec, char *err, size_t err_cap);
@@ -67,8 +72,10 @@ void tr_vm_release(tr_vm_conn_t *conn);
  * Returns the current sequence. */
 uint64_t tr_vm_wait_update(tr_vm_conn_t *conn, uint64_t last_seq, int timeout_ms);
 
-/* Copy the current framebuffer (see tr_rfb_copy_frame). Returns 0 when not connected yet. */
-uint64_t tr_vm_copy_frame(tr_vm_conn_t *conn, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h);
+/* Copy the current picture as XRGB8888. *cursor_drawn reports whether the guest pointer was
+ * blended in (D-Bus hardware cursor). Returns 0 when there is no picture yet. */
+uint64_t tr_vm_copy_frame(tr_vm_conn_t *conn, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
+                          bool *cursor_drawn);
 
 /* Current geometry (0x0 when disconnected). */
 void tr_vm_size(tr_vm_conn_t *conn, uint32_t *w, uint32_t *h);
@@ -77,8 +84,12 @@ void tr_vm_size(tr_vm_conn_t *conn, uint32_t *w, uint32_t *h);
 int tr_vm_pointer(tr_vm_conn_t *conn, uint16_t x, uint16_t y, uint8_t mask);
 int tr_vm_key(tr_vm_conn_t *conn, uint32_t keysym, uint32_t xt_code, bool down);
 
-/* Open a one-off connection to a VM by display id (for CLI probing). Caller destroys. */
-tr_rfb_t *tr_vm_open_rfb(const char *display_id, char *err, size_t err_cap);
+/* Ask the guest to change resolution (D-Bus display only; -1 otherwise). */
+int tr_vm_request_size(tr_vm_conn_t *conn, uint32_t width, uint32_t height);
+
+/* One-off frame grab for the CLI (`snapshot`). transport receives e.g. "dbus (name)". */
+int tr_vm_snapshot(const char *display_id, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
+                   char *transport, size_t transport_cap, char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

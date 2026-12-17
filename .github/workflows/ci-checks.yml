@@ -238,7 +238,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev libx264-dev
+            build-essential cmake ninja-build pkg-config libssl-dev libx264-dev libglib2.0-dev
 
       - name: Build and test (Release)
         run: |
@@ -271,7 +271,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libssl-dev libx264-dev qemu-system-x86
+            cmake ninja-build pkg-config libssl-dev libx264-dev libglib2.0-dev qemu-system-x86 zstd
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
 

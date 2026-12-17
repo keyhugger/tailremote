@@ -3,6 +3,7 @@
 #endif
 
 #include "vm.h"
+#include "qdbus.h"
 #include "qmp.h"
 
 #include <ctype.h>
@@ -23,6 +24,17 @@
 #define VM_CONNECT_TIMEOUT_MS 3000
 #define VM_PROBE_TIMEOUT_MS 1500
 #define VM_SIZE_TTL_MS 30000
+/* After QEMU says a VM has no D-Bus display, use VNC without asking again for this long
+ * (a VM restarted with -display dbus is picked up afterwards). */
+#define VM_DBUS_RECHECK_MS 60000
+
+typedef enum { VM_DBUS_AUTO = 0, VM_DBUS_ON, VM_DBUS_OFF } vm_dbus_mode_t;
+
+/* A live picture/input source: QEMU D-Bus display (tier 1) or VNC (tier 0). */
+typedef struct {
+    tr_rfb_t *rfb;
+    tr_qdbus_t *qd;
+} vm_src_t;
 
 typedef struct vm_entry {
     char key[48];
@@ -31,6 +43,9 @@ typedef struct vm_entry {
     char qmp[256];
     char vnc[256];
     char password[64];
+    vm_dbus_mode_t dbus_mode;
+    int64_t dbus_absent_ms; /* last time QEMU reported no D-Bus display (0 = never) */
+    char transport[8];      /* "dbus" / "vnc" of the last successful connection */
     bool from_scan;
     bool present;
     uint32_t w;
@@ -45,16 +60,19 @@ struct tr_vm_conn {
     int refs;                 /* guarded by g_mu */
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    tr_rfb_t *rfb;            /* guarded by mu */
+    vm_src_t src;             /* guarded by mu */
     uint64_t seq;             /* guarded by mu */
     bool stop;                /* guarded by mu */
     pthread_t supervisor;
 };
 
 typedef struct {
+    char key[48];
     char qmp[256];
     char vnc[256];
     char password[64];
+    vm_dbus_mode_t dbus_mode;
+    bool skip_dbus;
 } vm_endpoint_t;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -114,6 +132,7 @@ static bool valid_key(const char *k) {
 int tr_vm_add_spec(const char *spec, char *err, size_t err_cap) {
     char buf[1024];
     char id[64] = {0}, name[128] = {0}, qmp[256] = {0}, vnc[256] = {0}, pw[64] = {0};
+    vm_dbus_mode_t dbus_mode = VM_DBUS_AUTO;
     if (!spec || strlen(spec) >= sizeof(buf)) {
         snprintf(err, err_cap, "invalid --vm spec");
         return -1;
@@ -133,7 +152,15 @@ int tr_vm_add_spec(const char *spec, char *err, size_t err_cap) {
         else if (strcmp(k, "qmp") == 0) snprintf(qmp, sizeof(qmp), "%s", v);
         else if (strcmp(k, "vnc") == 0) snprintf(vnc, sizeof(vnc), "%s", v);
         else if (strcmp(k, "password") == 0) snprintf(pw, sizeof(pw), "%s", v);
-        else {
+        else if (strcmp(k, "dbus") == 0) {
+            if (strcmp(v, "auto") == 0) dbus_mode = VM_DBUS_AUTO;
+            else if (strcmp(v, "on") == 0) dbus_mode = VM_DBUS_ON;
+            else if (strcmp(v, "off") == 0) dbus_mode = VM_DBUS_OFF;
+            else {
+                snprintf(err, err_cap, "--vm: dbus= must be auto, on or off");
+                return -1;
+            }
+        } else {
             snprintf(err, err_cap, "--vm: unknown key '%s'", k);
             return -1;
         }
@@ -144,6 +171,10 @@ int tr_vm_add_spec(const char *spec, char *err, size_t err_cap) {
     }
     if (!qmp[0] && !vnc[0]) {
         snprintf(err, err_cap, "--vm %s: needs qmp= or vnc=", id);
+        return -1;
+    }
+    if (dbus_mode == VM_DBUS_ON && !qmp[0]) {
+        snprintf(err, err_cap, "--vm %s: dbus=on needs qmp= (the D-Bus display is attached via QMP)", id);
         return -1;
     }
     pthread_mutex_lock(&g_mu);
@@ -158,6 +189,7 @@ int tr_vm_add_spec(const char *spec, char *err, size_t err_cap) {
     snprintf(e->qmp, sizeof(e->qmp), "%s", qmp);
     snprintf(e->vnc, sizeof(e->vnc), "%s", vnc);
     snprintf(e->password, sizeof(e->password), "%s", pw);
+    e->dbus_mode = dbus_mode;
     e->from_scan = false;
     e->present = true;
     pthread_mutex_unlock(&g_mu);
@@ -236,6 +268,7 @@ static void scan_proxmox(void) {
         snprintf(e->qmp, sizeof(e->qmp), "%s/%s.qmp", g_run_dir, found[i]);
         e->vnc[0] = '\0';
         e->password[0] = '\0';
+        e->dbus_mode = VM_DBUS_AUTO;
         e->from_scan = true;
         e->present = true;
     }
@@ -300,9 +333,49 @@ static int connect_tcp(const char *hostport, char *err, size_t cap) {
     return fd;
 }
 
-static tr_rfb_t *open_endpoint(const vm_endpoint_t *ep, int timeout_ms, char *err, size_t cap) {
+static void mark_dbus_absent(const char *key, bool absent) {
+    pthread_mutex_lock(&g_mu);
+    vm_entry_t *e = find_key_locked(key);
+    if (e) e->dbus_absent_ms = absent ? now_ms() : 0;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void note_transport(const char *key, const char *transport) {
+    pthread_mutex_lock(&g_mu);
+    vm_entry_t *e = find_key_locked(key);
+    if (e) snprintf(e->transport, sizeof(e->transport), "%s", transport);
+    pthread_mutex_unlock(&g_mu);
+}
+
+/*
+ * Connect to a VM: the QEMU D-Bus display when available (and allowed), otherwise VNC.
+ * on_update may be NULL (probe). The source is started (receiving frames) on success.
+ */
+static int open_source(const vm_endpoint_t *ep, int timeout_ms, void (*on_update)(void *), void *ud,
+                       vm_src_t *out, char *err, size_t cap) {
+    memset(out, 0, sizeof(*out));
+    err[0] = '\0';
+    if (ep->qmp[0] && ep->dbus_mode != VM_DBUS_OFF && !(ep->skip_dbus && ep->dbus_mode == VM_DBUS_AUTO)) {
+        bool absent = false;
+        char derr[256];
+        int fd = tr_qmp_add_client(ep->qmp, "@dbus-display", timeout_ms, derr, sizeof(derr), &absent);
+        if (fd >= 0) {
+            out->qd = tr_qdbus_connect(fd, timeout_ms, on_update, ud, derr, sizeof(derr));
+            if (out->qd) {
+                mark_dbus_absent(ep->key, false);
+                note_transport(ep->key, "dbus");
+                return 0;
+            }
+        }
+        if (absent) mark_dbus_absent(ep->key, true);
+        if (ep->dbus_mode == VM_DBUS_ON) {
+            snprintf(err, cap, "D-Bus display: %s", derr);
+            return -1;
+        }
+        if (!absent) fprintf(stderr, "[vm] %s: D-Bus display failed (%s), using VNC\n", ep->key, derr);
+    }
     int fd = -1;
-    if (ep->qmp[0]) {
+    if (ep->qmp[0] && !ep->vnc[0]) {
         fd = tr_qmp_vnc_add_client(ep->qmp, timeout_ms, err, cap);
     } else if (strncmp(ep->vnc, "unix:", 5) == 0) {
         fd = connect_unix(ep->vnc + 5, err, cap);
@@ -311,19 +384,75 @@ static tr_rfb_t *open_endpoint(const vm_endpoint_t *ep, int timeout_ms, char *er
     } else {
         snprintf(err, cap, "VM has no endpoint");
     }
-    if (fd < 0) return NULL;
-    return tr_rfb_handshake(fd, ep->password, timeout_ms, err, cap);
+    if (fd < 0) return -1;
+    out->rfb = tr_rfb_handshake(fd, ep->password, timeout_ms, err, cap);
+    if (!out->rfb) return -1;
+    if (tr_rfb_start(out->rfb, on_update, ud) != 0) {
+        tr_rfb_destroy(out->rfb);
+        out->rfb = NULL;
+        snprintf(err, cap, "reader thread failed");
+        return -1;
+    }
+    note_transport(ep->key, "vnc");
+    return 0;
+}
+
+static void src_destroy(vm_src_t *src) {
+    if (src->qd) tr_qdbus_destroy(src->qd);
+    if (src->rfb) tr_rfb_destroy(src->rfb);
+    memset(src, 0, sizeof(*src));
+}
+
+static bool src_present(const vm_src_t *src) {
+    return src->qd || src->rfb;
+}
+
+static bool src_alive(const vm_src_t *src) {
+    return src->qd ? tr_qdbus_alive(src->qd) : (src->rfb && tr_rfb_alive(src->rfb));
+}
+
+static void src_size(const vm_src_t *src, uint32_t *w, uint32_t *h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (src->qd) tr_qdbus_size(src->qd, w, h);
+    else if (src->rfb) tr_rfb_size(src->rfb, w, h);
+}
+
+static uint64_t src_seq(const vm_src_t *src) {
+    return src->qd ? tr_qdbus_seq(src->qd) : (src->rfb ? tr_rfb_seq(src->rfb) : 0);
+}
+
+static const char *src_name(const vm_src_t *src) {
+    return src->qd ? tr_qdbus_name(src->qd) : (src->rfb ? tr_rfb_name(src->rfb) : "");
+}
+
+static const char *src_transport(const vm_src_t *src) {
+    return src->qd ? "dbus" : (src->rfb ? "vnc" : "");
+}
+
+/* Wait (bounded) for the first picture; D-Bus scanouts arrive asynchronously after connect. */
+static void src_wait_first_frame(const vm_src_t *src, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms && src_alive(src); waited += 20) {
+        uint32_t w = 0, h = 0;
+        src_size(src, &w, &h);
+        if (src_seq(src) > 0 && w && h) return;
+        usleep(20000);
+    }
 }
 
 static bool endpoint_for_locked(const vm_entry_t *e, vm_endpoint_t *ep) {
     if (!e) return false;
+    snprintf(ep->key, sizeof(ep->key), "%s", e->key);
     snprintf(ep->qmp, sizeof(ep->qmp), "%s", e->qmp);
     snprintf(ep->vnc, sizeof(ep->vnc), "%s", e->vnc);
     snprintf(ep->password, sizeof(ep->password), "%s", e->password);
+    ep->dbus_mode = e->dbus_mode;
+    ep->skip_dbus = e->dbus_absent_ms && now_ms() - e->dbus_absent_ms < VM_DBUS_RECHECK_MS;
     return true;
 }
 
-tr_rfb_t *tr_vm_open_rfb(const char *display_id, char *err, size_t err_cap) {
+int tr_vm_snapshot(const char *display_id, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
+                   char *transport, size_t transport_cap, char *err, size_t err_cap) {
     scan_proxmox();
     vm_endpoint_t ep;
     pthread_mutex_lock(&g_mu);
@@ -331,9 +460,21 @@ tr_rfb_t *tr_vm_open_rfb(const char *display_id, char *err, size_t err_cap) {
     pthread_mutex_unlock(&g_mu);
     if (!ok) {
         snprintf(err, err_cap, "unknown VM '%s'", display_id);
-        return NULL;
+        return -1;
     }
-    return open_endpoint(&ep, VM_CONNECT_TIMEOUT_MS, err, err_cap);
+    vm_src_t src;
+    if (open_source(&ep, VM_CONNECT_TIMEOUT_MS, NULL, NULL, &src, err, err_cap) != 0) return -1;
+    src_wait_first_frame(&src, 3000);
+    uint64_t got = 0;
+    if (src.qd) got = tr_qdbus_copy_frame(src.qd, dst, cap, w, h, NULL);
+    else if (tr_rfb_seq(src.rfb) > 0) got = tr_rfb_copy_frame(src.rfb, dst, cap, w, h);
+    if (transport) snprintf(transport, transport_cap, "%s (%s)", src_transport(&src), src_name(&src));
+    src_destroy(&src);
+    if (!got) {
+        snprintf(err, err_cap, "no frame received");
+        return -1;
+    }
+    return 0;
 }
 
 /* ---------- Listing ---------- */
@@ -371,11 +512,14 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
 
     for (int i = 0; i < nprobe; ++i) {
         char err[256];
-        tr_rfb_t *r = open_endpoint(&probe_eps[i], VM_PROBE_TIMEOUT_MS, err, sizeof(err));
+        vm_src_t src;
+        bool r = open_source(&probe_eps[i], VM_PROBE_TIMEOUT_MS, NULL, NULL, &src, err, sizeof(err)) == 0;
         uint32_t w = 0, h = 0;
         if (r) {
-            tr_rfb_size(r, &w, &h);
-            tr_rfb_destroy(r);
+            src_wait_first_frame(&src, VM_PROBE_TIMEOUT_MS);
+            src_size(&src, &w, &h);
+            src_destroy(&src);
+            r = w && h;
         } else {
             fprintf(stderr, "[vm] probe %s: %s\n", probe_ids[i], err);
         }
@@ -404,12 +548,14 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
         o->width = e->w;
         o->height = e->h;
         o->size_known = e->size_known;
+        snprintf(o->transport, sizeof(o->transport), "%s", e->transport);
         if (e->conn) {
             uint32_t w = 0, h = 0;
             pthread_mutex_lock(&e->conn->mu);
-            if (e->conn->rfb && tr_rfb_alive(e->conn->rfb)) {
-                tr_rfb_size(e->conn->rfb, &w, &h);
+            if (src_alive(&e->conn->src)) {
+                src_size(&e->conn->src, &w, &h);
                 o->connected = true;
+                snprintf(o->transport, sizeof(o->transport), "%s", src_transport(&e->conn->src));
             }
             pthread_mutex_unlock(&e->conn->mu);
             if (w && h) {
@@ -419,6 +565,7 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
                 e->size_ms = now_ms();
             }
         }
+        o->resizable = strcmp(o->transport, "dbus") == 0;
     }
     pthread_mutex_unlock(&g_mu);
     qsort(out, (size_t)n, sizeof(out[0]), cmp_entries);
@@ -427,7 +574,7 @@ int tr_vm_list(tr_vm_info_t *out, int max_out) {
 
 /* ---------- Shared live connections ---------- */
 
-static void on_rfb_update(void *userdata) {
+static void on_src_update(void *userdata) {
     tr_vm_conn_t *c = (tr_vm_conn_t *)userdata;
     pthread_mutex_lock(&c->mu);
     c->seq++;
@@ -457,19 +604,19 @@ static void *supervisor_main(void *arg) {
             pthread_mutex_unlock(&c->mu);
             break;
         }
-        tr_rfb_t *dead = NULL;
-        if (c->rfb && !tr_rfb_alive(c->rfb)) {
-            dead = c->rfb;
-            c->rfb = NULL;
+        vm_src_t dead = {0};
+        if (src_present(&c->src) && !src_alive(&c->src)) {
+            dead = c->src;
+            memset(&c->src, 0, sizeof(c->src));
             c->seq++;
             pthread_cond_broadcast(&c->cv);
         }
-        bool need = c->rfb == NULL;
+        bool need = !src_present(&c->src);
         if (!need) timed_wait(&c->cv, &c->mu, 500);
         pthread_mutex_unlock(&c->mu);
-        if (dead) {
-            /* Destroy outside c->mu: the reader thread's final callback takes c->mu. */
-            tr_rfb_destroy(dead);
+        if (src_present(&dead)) {
+            /* Destroy outside c->mu: the source's final callback takes c->mu. */
+            src_destroy(&dead);
             fprintf(stderr, "[vm] %s: connection lost, reconnecting\n", c->vm->display_id);
         }
         if (!need) continue;
@@ -479,27 +626,27 @@ static void *supervisor_main(void *arg) {
         endpoint_for_locked(c->vm, &ep);
         pthread_mutex_unlock(&g_mu);
         char err[256];
-        tr_rfb_t *r = open_endpoint(&ep, VM_CONNECT_TIMEOUT_MS, err, sizeof(err));
-        if (r && tr_rfb_start(r, on_rfb_update, c) != 0) {
-            tr_rfb_destroy(r);
-            r = NULL;
-            snprintf(err, sizeof(err), "reader thread failed");
-        }
-        if (r) {
+        vm_src_t src;
+        if (open_source(&ep, VM_CONNECT_TIMEOUT_MS, on_src_update, c, &src, err, sizeof(err)) == 0) {
             pthread_mutex_lock(&c->mu);
             if (c->stop) {
                 pthread_mutex_unlock(&c->mu);
-                tr_rfb_destroy(r);
+                src_destroy(&src);
                 break;
             }
-            c->rfb = r;
+            c->src = src;
             c->seq++;
             pthread_cond_broadcast(&c->cv);
             pthread_mutex_unlock(&c->mu);
             uint32_t w = 0, h = 0;
-            tr_rfb_size(r, &w, &h);
-            fprintf(stderr, "[vm] %s: connected %ux%u (%s)%s\n", c->vm->display_id, w, h,
-                    tr_rfb_name(r), ep.qmp[0] ? " via QMP add_client" : "");
+            src_size(&src, &w, &h);
+            if (src.qd) {
+                fprintf(stderr, "[vm] %s: connected via QEMU D-Bus display (%s)\n", c->vm->display_id,
+                        tr_qdbus_name(src.qd));
+            } else {
+                fprintf(stderr, "[vm] %s: connected %ux%u via VNC (%s)%s\n", c->vm->display_id, w, h,
+                        src_name(&src), ep.qmp[0] && !ep.vnc[0] ? ", QMP add_client" : "");
+            }
             backoff_ms = 250;
             logged = false;
         } else {
@@ -512,10 +659,10 @@ static void *supervisor_main(void *arg) {
         }
     }
     pthread_mutex_lock(&c->mu);
-    tr_rfb_t *r = c->rfb;
-    c->rfb = NULL;
+    vm_src_t last = c->src;
+    memset(&c->src, 0, sizeof(c->src));
     pthread_mutex_unlock(&c->mu);
-    if (r) tr_rfb_destroy(r);
+    if (src_present(&last)) src_destroy(&last);
     return NULL;
 }
 
@@ -580,11 +727,14 @@ uint64_t tr_vm_wait_update(tr_vm_conn_t *c, uint64_t last_seq, int timeout_ms) {
     return s;
 }
 
-uint64_t tr_vm_copy_frame(tr_vm_conn_t *c, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h) {
+uint64_t tr_vm_copy_frame(tr_vm_conn_t *c, uint8_t **dst, size_t *cap, uint32_t *w, uint32_t *h,
+                          bool *cursor_drawn) {
+    if (cursor_drawn) *cursor_drawn = false;
     if (!c) return 0;
     pthread_mutex_lock(&c->mu);
     uint64_t got = 0;
-    if (c->rfb && tr_rfb_seq(c->rfb) > 0) got = tr_rfb_copy_frame(c->rfb, dst, cap, w, h);
+    if (c->src.qd) got = tr_qdbus_copy_frame(c->src.qd, dst, cap, w, h, cursor_drawn);
+    else if (c->src.rfb && tr_rfb_seq(c->src.rfb) > 0) got = tr_rfb_copy_frame(c->src.rfb, dst, cap, w, h);
     pthread_mutex_unlock(&c->mu);
     return got;
 }
@@ -594,14 +744,15 @@ void tr_vm_size(tr_vm_conn_t *c, uint32_t *w, uint32_t *h) {
     if (h) *h = 0;
     if (!c) return;
     pthread_mutex_lock(&c->mu);
-    if (c->rfb) tr_rfb_size(c->rfb, w, h);
+    src_size(&c->src, w, h);
     pthread_mutex_unlock(&c->mu);
 }
 
 int tr_vm_pointer(tr_vm_conn_t *c, uint16_t x, uint16_t y, uint8_t mask) {
     if (!c) return -1;
     pthread_mutex_lock(&c->mu);
-    int rc = c->rfb ? tr_rfb_pointer(c->rfb, x, y, mask) : -1;
+    int rc = c->src.qd ? tr_qdbus_pointer(c->src.qd, x, y, mask)
+                       : (c->src.rfb ? tr_rfb_pointer(c->src.rfb, x, y, mask) : -1);
     pthread_mutex_unlock(&c->mu);
     return rc;
 }
@@ -609,7 +760,16 @@ int tr_vm_pointer(tr_vm_conn_t *c, uint16_t x, uint16_t y, uint8_t mask) {
 int tr_vm_key(tr_vm_conn_t *c, uint32_t keysym, uint32_t xt_code, bool down) {
     if (!c) return -1;
     pthread_mutex_lock(&c->mu);
-    int rc = c->rfb ? tr_rfb_key(c->rfb, keysym, xt_code, down) : -1;
+    int rc = c->src.qd ? tr_qdbus_key(c->src.qd, xt_code, down)
+                       : (c->src.rfb ? tr_rfb_key(c->src.rfb, keysym, xt_code, down) : -1);
+    pthread_mutex_unlock(&c->mu);
+    return rc;
+}
+
+int tr_vm_request_size(tr_vm_conn_t *c, uint32_t width, uint32_t height) {
+    if (!c) return -1;
+    pthread_mutex_lock(&c->mu);
+    int rc = c->src.qd ? tr_qdbus_request_size(c->src.qd, width, height) : -1;
     pthread_mutex_unlock(&c->mu);
     return rc;
 }

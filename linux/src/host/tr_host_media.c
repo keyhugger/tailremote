@@ -44,10 +44,22 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     s->total_encode_sec += pkt->encode_ms / 1000.0;
 }
 
+static void send_cursor_embedded(tr_session_t *s, bool embedded) {
+    const char *msg = embedded ? "{\"type\":\"cursor-embedded\",\"embedded\":true}"
+                               : "{\"type\":\"cursor-embedded\",\"embedded\":false}";
+    tailrtc_send_datachannel(s->rtc, msg, strlen(msg));
+}
+
 static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !frame || frame->width == 0 || frame->height == 0) return;
     if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
+    if (frame->cursor_state != TR_CURSOR_UNREPORTED &&
+        atomic_exchange(&s->cursor_state, frame->cursor_state) != frame->cursor_state && s->rtc) {
+        /* The source drew (or stopped drawing) the pointer into the picture: let the viewer
+         * hide or restore its local pointer so only one is visible. */
+        send_cursor_embedded(s, frame->cursor_state == TR_CURSOR_IN_FRAME);
+    }
 
     pthread_mutex_lock(&s->media_mu);
     int cur_fps = s->fps > 0 ? s->fps : 60;
@@ -183,8 +195,7 @@ static void on_rtc_datachannel_open(void *userdata, const char *label) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !s->rtc || !label) return;
     if (strcmp(label, "input") == 0) {
-        const char *msg = "{\"type\":\"cursor-embedded\",\"embedded\":false}";
-        tailrtc_send_datachannel(s->rtc, msg, strlen(msg));
+        send_cursor_embedded(s, atomic_load(&s->cursor_state) == TR_CURSOR_IN_FRAME);
     }
 }
 

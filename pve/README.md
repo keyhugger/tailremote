@@ -1,4 +1,4 @@
-# tailremote-pve — agentless VM streaming for Proxmox VE (phase 1)
+# tailremote-pve — agentless VM streaming for Proxmox VE
 
 `tailremote-pve` runs on a Proxmox node and streams **any running VM** to a browser:
 BIOS/UEFI screens, OS installers, Windows, Linux, BSD, recovery consoles. Nothing is
@@ -6,8 +6,16 @@ installed in the guest. It reads each VM's display at the hypervisor and sends i
 **unchanged TailRemote web viewer** as hardware or software H.264 over WebRTC. Every VM shows
 up as a selectable display in the viewer.
 
-This is **tier 0** of the plan in [`docs/design/fork-architecture.md`](../docs/design/fork-architecture.md):
-it works with every VM as Proxmox already starts it, with no VM config changes and no restart.
+It reaches each VM in one of two ways, chosen automatically per VM
+(see [`docs/design/fork-architecture.md`](../docs/design/fork-architecture.md)):
+
+| | Tier 0: VNC | Tier 1: QEMU D-Bus display |
+|---|---|---|
+| VM changes | none: every VM as Proxmox starts it | `-display dbus,p2p=yes` (one `qm set`, VM restart) |
+| Frame rate | ≤ 30 fps (QEMU's 30 ms VNC refresh) | 60 fps measured (pushed as the guest flushes, virtio-gpu) |
+| Resize to the viewer ("Match size") | no | yes (virtio-gpu guests) |
+| Guest hardware cursor | not shown | drawn into the stream; viewer hides its own |
+| Input | VNC + QEMU scancode extension | QEMU Keyboard/Mouse interfaces (absolute or relative) |
 
 ```
  Browser (web/ viewer) ──WebRTC (H.264, DataChannel input)──┐
@@ -17,37 +25,42 @@ it works with every VM as Proxmox already starts it, with no VM config changes a
    TailRemote Linux host code, reused as-is:                │
    HTTP API · sessions · TailRTC · NVENC / VA-API / x264 ───┘
    + VM backend (this directory):
-     vm_capture.c  frames from the VM's VNC framebuffer
-     vm_input.c    pointer + QEMU extended key events (scancodes)
-     vm.c / qmp.c  Proxmox discovery, QMP add_client, shared reconnecting connections
-        │ unix socket, RFB raw encoding (local, never sent over the network)
+     vm_capture.c / vm_input.c   frames + input for each VM "display"
+     vm.c                        discovery, per-VM transport choice, shared reconnecting connections
+     qdbus.c                     tier 1: QEMU D-Bus display client (GLib)
+     rfb.c                       tier 0: VNC client
+     qmp.c                       transient QMP add_client (no passwords touched)
+        │ local unix sockets only (never sent over the network)
         ▼
- QEMU (Proxmox qemu-server) VNC server for each VM
+ QEMU (Proxmox qemu-server) for each VM
 ```
 
 ## How it attaches to a VM
 
 Proxmox starts every VM with `-vnc unix:/var/run/qemu-server/<vmid>.vnc,password=on` and a
 QMP socket at `/var/run/qemu-server/<vmid>.qmp`. The agent never uses or changes the VNC
-password, because Proxmox rotates it for its own noVNC console tickets. Instead it:
+password, because Proxmox rotates it for its own noVNC console tickets. For each connection it:
 
 1. connects to the VM's QMP socket for a few milliseconds,
-2. passes QEMU one end of a socketpair (`getfd`) and calls
-   `add_client protocol=vnc skipauth=true`,
+2. passes QEMU one end of a socketpair (`getfd`) and calls `add_client` with protocol
+   `@dbus-display` (tier 1) or, if the VM has no D-Bus display, `vnc` with `skipauth=true`,
 3. disconnects from QMP, since Proxmox's own tools need that socket and QEMU serves one QMP
    client at a time,
-4. speaks RFB over its end of the socketpair: 32-bit XRGB raw/CopyRect updates, plus QEMU's
-   Extended Key Event for layout-independent scancode input.
+4. speaks D-Bus or RFB over its end of the socketpair.
 
-The Proxmox web console (noVNC) keeps working next to it. VMs are discovered from running PID
-files; names come from `/etc/pve/qemu-server/<vmid>.conf`.
+On the D-Bus path, a second socketpair is handed to QEMU with `Console.RegisterListener`;
+QEMU then calls the agent's Listener object with scanouts (shared memory on QEMU ≥ 9, inline
+pixel data on QEMU 7/8), damage updates, and cursor image/position.
+
+The Proxmox web console (noVNC/SPICE) keeps working next to it. VMs are discovered from running
+PID files; names come from `/etc/pve/qemu-server/<vmid>.conf`.
 
 ## Build
 
 On the Proxmox node (Debian 12/13 based), or any Debian/Ubuntu box:
 
 ```bash
-apt install build-essential cmake pkg-config libssl-dev libx264-dev
+apt install build-essential cmake pkg-config libssl-dev libx264-dev libglib2.0-dev
 ```
 
 ```bash
@@ -66,9 +79,10 @@ ctest --test-dir build-pve
 cmake --install build-pve --prefix /usr
 ```
 
-The result is one ~0.4 MB binary that depends on libc, OpenSSL 3 and libx264. With a usable
-Intel/AMD iGPU (VA-API) or NVIDIA GPU (NVENC) on the node, the existing hardware encoders are
-picked first, and HEVC becomes available. x264 is the fallback for GPU-less nodes.
+The result is one ~0.4 MB binary that depends on libc, GLib/GIO, OpenSSL 3 and libx264, all of
+which a Proxmox node already has or gets from Debian. With a usable Intel/AMD iGPU (VA-API) or
+NVIDIA GPU (NVENC) on the node, the existing hardware encoders are picked first, and HEVC
+becomes available. x264 is the fallback for GPU-less nodes.
 
 ## Use
 
@@ -86,8 +100,10 @@ tailremote-pve snapshot 100 /tmp/vm100.ppm
 tailremote-pve serve --token "$(openssl rand -hex 24)"
 ```
 
-`serve` prints a viewer URL such as `http://<node-ip>:7444/?token=...`. Open it in a browser
-on the same network and switch between VMs with the viewer's display switcher.
+`list` shows each VM's size and transport (`dbus` or `vnc`). `serve` prints a viewer URL such
+as `http://<node-ip>:7444/?token=...`. Open it in a browser on the same network and switch
+between VMs with the viewer's display switcher. On tier-1 VMs, the viewer's display panel offers
+**Match size**, which sets the guest resolution to the browser window.
 
 As a service:
 
@@ -106,13 +122,44 @@ Options: `--port` (default 7444), `--token`, `--web-dir`, `--no-proxmox`, `--run
 tailremote-pve serve --no-proxmox \
   --vm 'id=win11,name=Windows 11,qmp=/run/vms/win11.qmp' \
   --vm 'id=lab,vnc=unix:/run/vms/lab.vnc' \
-  --vm 'id=old,vnc=10.0.0.5:5901,password=secret'
+  --vm 'id=old,vnc=10.0.0.5:5901,password=secret,dbus=off'
 ```
+
+`dbus=auto` (default) uses the D-Bus display when the VM has one and falls back to VNC;
+`dbus=on` requires it; `dbus=off` always uses VNC.
 
 **Firewall:** viewers need `tcp/7444` (page + signaling) and UDP to the node (WebRTC media on
 ephemeral ports).
 
-## Security model (phase 1)
+## Enabling tier 1 on a Proxmox VM
+
+```bash
+kvm -display help | grep dbus
+```
+
+If that prints `dbus`, Proxmox's QEMU build includes the D-Bus display. Its build flags suggest
+it should, but this has not been confirmed on a Proxmox node yet. Then, per VM:
+
+```bash
+qm set <vmid> --vga virtio --args '-display dbus,p2p=yes'
+```
+
+```bash
+qm stop <vmid> && qm start <vmid>
+```
+
+```bash
+qm showcmd <vmid> --pretty | grep -E 'display|vnc'
+```
+
+A full stop/start is needed: a reboot inside the guest doesn't restart QEMU. `--vga virtio`
+(virtio-gpu) gives 60 fps and Match size. Linux has the driver built in; Windows guests need the
+virtio-win GPU driver (`viogpudo`). Other display adapters also work over D-Bus but are
+still scanned by QEMU at ~33 Hz and can't be resized. If the VM already has `args`, append to
+them. Don't use `gl=on`/virgl displays yet: DMA-BUF scanouts are tier 2. VMs without the
+setting keep working over VNC.
+
+## Security model
 
 - **LAN only.** Signaling is plain HTTP plus a bearer token, the same as TailRemote's
   Direct Network mode. Keep the port on a management network or VPN. TLS, real users and
@@ -122,25 +169,29 @@ ephemeral ports).
 - **No file transfer.** The desktop host's upload/clipboard/drop endpoints would write
   viewer-supplied files onto the node's filesystem, so the agent refuses them (`501`) without
   reading the body (`src/vm_transfer.c`).
+- **Untrusted sizes from QEMU are bounded.** RFB rects must lie inside the framebuffer, and
+  D-Bus shared-memory scanouts are only mapped when the fd really holds them (a short map would
+  otherwise crash the agent).
 - **No upstream updates.** The desktop host's update check against the upstream project is
   stubbed out.
 
 ## What works, measured
 
 Tested against QEMU 8.2 VMs started the way Proxmox's qemu-server starts them
-(password-protected VNC unix socket, QMP socket, PID files, `/etc/pve`-style configs) and
-viewed in Chromium through the real web viewer. Everything below is automated in
-`tests/e2e/run.sh`. **Not yet run on an actual Proxmox node.**
+(password-protected VNC unix socket, QMP socket, PID files, `/etc/pve`-style configs; tier-1 VMs
+also with `-display dbus,p2p=yes`) and viewed in Chromium through the real web viewer.
+Everything below is automated in `tests/e2e/run.sh`. **Not yet run on an actual Proxmox node.**
 
 | Check | Result |
 |---|---|
-| Discovery: running VMs listed with config names; stale sockets ignored | pass |
+| Discovery: running VMs listed with config names and transport (vnc/dbus); stale sockets ignored | pass |
 | First decoded frame after opening the viewer URL | ~0.6 s |
 | SeaBIOS: Esc pressed in the browser opens the boot menu (pre-OS input) | pass |
-| Linux guest: typed shell command with shifted symbols runs correctly (physical-keyboard Shift events and touch-keyboard modifier flags) | pass |
-| VM reset mid-session: stream follows 1024×768 → 720×400 → 1024×768 | pass |
-| Sustained motion (guest scrolling, TCG-emulated) | ~24 fps presented = fps encoded (no drops) |
-| Agent CPU, 1024×768 scrolling at ~25 fps, x264 | ≤ 27 % of one core (≈ 3 % on a static screen) |
+| Linux guest, VNC and D-Bus: typed shell command with shifted symbols runs correctly (physical-keyboard Shift events and touch-keyboard modifier flags) | pass |
+| VM reset mid-session (VNC): stream follows 1024×768 → 720×400 → 1024×768 | pass |
+| Tier 1, guest animating at 60 Hz (DRM, dirty rects), same VM | **D-Bus 59.3 fps encoded / 56–59 fps presented; VNC 30 fps** |
+| Tier 1, resize request: guest (virtio-gpu) switches resolution, stream follows | pass |
+| Agent CPU, x264, Release build | ~0.6 core at 60 fps (1280×800 source, D-Bus); ≤ 0.27 core at 1024×768 / 25 fps (VNC); ~3 % static |
 | ASan/UBSan across unit + e2e runs | clean |
 
 Software encoder cost on desktop-like content (`build-pve/bench_pve_x264`, 4 vCPU Xeon @ 2.3 GHz,
@@ -156,31 +207,40 @@ CPU time across all encoder threads):
 Run the benchmark on your own node to size it. Override the preset with `TR_X264_PRESET` and
 the thread count with `TR_X264_THREADS`.
 
-## Limits of tier 0 (by design)
+### Not yet verified
 
-- **~30 fps maximum.** QEMU's VNC server refreshes every 30 ms. Sessions are capped to the
-  30 fps tier: this keeps the stream at native resolution within browser H.264 levels and
-  gives x264 the right per-frame bit budget. 60 fps needs the D-Bus display (tier 1).
-- **Extra copy and latency.** Pixels cross a unix socket and are copied once before encoding,
-  adding up to one VNC refresh interval (≤ 30 ms) of latency.
-- **No audio, no clipboard, no "match my screen" resize.** These need the QEMU D-Bus display
-  or guest agents (tier 1).
-- **Cursor.** The viewer draws its own pointer. std-VGA guests also draw theirs into the
-  framebuffer. Guests with a hardware cursor (e.g. virtio-gpu) may not show theirs in the
-  stream; this is not yet tested.
-- **Live migration** drops the session; reconnect after the VM lands on the other node.
+- **QEMU ≥ 9 shared-memory scanouts.** Proxmox 8.2+ and 9 ship QEMU 9/10, and those use
+  `Listener.Unix.Map`. This path is implemented and covered by a fake-QEMU unit test that
+  follows QEMU's protocol, but it has only run against real QEMU 8.2, which uses the inline path.
+- **Guest hardware cursors** in real guests: the compositing is unit-tested, but the test
+  guests use text consoles without a pointer.
+- **GUI guests (Windows/GNOME) under KVM.** The tests use emulated (TCG) Linux guests.
+
+## Limits
+
+- **Tier 0 (VNC):** ≤ 30 fps; no resize; no guest hardware cursor; up to one refresh interval
+  (≤ 30 ms) of extra latency.
+- **Tier 1 (D-Bus):** needs a VM restart with the extra args. 60 fps and resize need
+  virtio-gpu. No DMA-BUF zero-copy (`gl=on`) yet.
+- **Both:** no audio and no clipboard yet (QEMU's D-Bus audio/clipboard interfaces are next).
+  Live migration drops the session; reconnect after the VM lands on the other node.
 
 ## Changes to shared code
 
 `tailremote-pve` builds the Linux host sources from `../linux` and replaces only the platform
 seams at link time: capture, input, audio, desktop integrations, file transfer, update check.
-Shared files changed, each also useful to the desktop host:
+Shared files changed, each also usable by the desktop host:
 
 - `linux/src/encoder/tr_encoder_x264.c` (new) and `tr_encoder.c`: optional libx264 fallback
   backend (`TAILREMOTE_HAS_X264`), used only when NVENC/VA-API cannot open.
 - `linux/src/host/tr_capture_fit.h`, `tr_host_offer.c`, `tr_host_sessions.c`: session fps is
   capped to what the display can refresh (`tr_capture_fit_fps_cap`). Desktops at ≥ 45 Hz are
   unaffected; the existing `test_capture_fit` covers the rule.
+- `linux/include/tr_capture.h`, `tr_host_media.c`, `tr_host_status.c`, `tr_host_sessions.c`:
+  - frames can report whether the pointer is drawn into them, and the host tells the viewer to
+    hide or show its local pointer;
+  - displays can be `resizable` without being virtual: the viewer gets **Match size**, and
+    `/mode` calls `tr_capture_set_display_size`, which the Wayland capture leaves unsupported.
 
 ## Tests
 
@@ -192,9 +252,18 @@ ctest --test-dir build-pve
 pve/tests/e2e/run.sh build-pve/tailremote-pve
 ```
 
-The unit tests cover the RFB protocol against a scripted server (QEMU's pseudo-rect-only
-updates, CopyRect overlap, resize, cut-text, VNC auth with an independent DES vector,
-oversized rects), the keymap, and the x264 backend. The end-to-end suite needs
-`qemu-system-x86_64`, Node with Playwright's Chromium, and `apt-get` to fetch a guest kernel
-and busybox once. CI runs both (`.github/workflows/ci-checks.yml`, jobs `build-pve` on Debian
-bookworm and `pve-e2e`).
+**Unit tests:**
+- RFB protocol against a scripted server: QEMU's pseudo-rect-only updates, CopyRect overlap,
+  resize, cut-text, VNC auth with an independent DES vector, oversized rects.
+- D-Bus display client against a scripted fake QEMU (`test_qdbus.c`): shared-memory and inline
+  scanouts, pixel formats, short-map rejection, cursor compositing, Keyboard/Mouse/SetUIInfo
+  calls, absolute→relative mouse switch, Disable, connection loss.
+- The keymap and the x264 backend.
+
+**End-to-end suite** (three scenarios: Proxmox discovery + SeaBIOS, Linux over VNC, Linux over
+D-Bus on virtio-gpu with a 60 Hz animation and resize). It needs:
+- `qemu-system-x86_64`, `zstd`, `gcc` with static libc, and Node with Playwright's Chromium;
+- `apt-get` to fetch a guest kernel, its modules and busybox once.
+
+CI runs both: `.github/workflows/ci-checks.yml`, jobs `build-pve` (Debian bookworm) and
+`pve-e2e`.

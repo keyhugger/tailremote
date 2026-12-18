@@ -110,6 +110,7 @@ struct tr_qdbus {
     uint32_t map_stride;
     uint32_t map_fmt;
     tr_damage_t dmg; /* rows written, for consumers' incremental copies */
+    int logged_mode; /* 0, or 1 inline / 2 map: last scanout kind written to the log */
     /* hardware cursor */
     uint8_t *cur; /* B,G,R,A bytes */
     int cur_w, cur_h, cur_hx, cur_hy;
@@ -252,6 +253,14 @@ static void mark_cursor_locked(tr_qdbus_t *q) {
     tr_damage_mark(&q->dmg, oy, oy + q->cur_h);
 }
 
+/* One log line when the scanout kind changes (field reports: which QEMU path is in use). */
+static void log_mode(tr_qdbus_t *q, int mode, uint32_t w, uint32_t h, uint32_t fmt) {
+    if (q->logged_mode == mode) return;
+    q->logged_mode = mode;
+    fprintf(stderr, "[qdbus] %s: %ux%u %s scanout (pixel format 0x%08x)\n", q->name[0] ? q->name : "vm", w, h,
+            mode == 2 ? "shared-memory (QEMU >= 9)" : "inline", fmt);
+}
+
 static bool valid_dims(uint32_t w, uint32_t h) {
     return w > 0 && h > 0 && w <= QD_MAX_DIM && h <= QD_MAX_DIM;
 }
@@ -345,7 +354,10 @@ static const char *on_scanout(tr_qdbus_t *q, GVariant *p) {
         }
     }
     g_variant_unref(data);
-    if (!bad) bump(q);
+    if (!bad) {
+        log_mode(q, 1, w, h, fmt);
+        bump(q);
+    }
     return bad;
 }
 
@@ -428,6 +440,7 @@ static const char *on_scanout_map(tr_qdbus_t *q, GDBusMethodInvocation *inv, GVa
     q->have_scanout = true;
     q->disabled = false;
     pthread_mutex_unlock(&q->fb_mu);
+    log_mode(q, 2, w, h, fmt);
     bump(q);
     return NULL;
 }

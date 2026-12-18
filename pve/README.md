@@ -409,3 +409,7 @@ D-Bus on virtio-gpu with a 60 Hz animation, resize, audio and clipboard). Agents
 
 CI runs both: `.github/workflows/ci-checks.yml`, jobs `build-pve` (Debian bookworm) and
 `pve-e2e`.
+
+**Field tests on a real Proxmox node:** step-by-step test cases in
+[`tests/proxmox/`](tests/proxmox/README.md), written so an agent or a person can run them,
+with a browser probe (`viewer_probe.mjs`) for objective numbers.
